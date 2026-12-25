@@ -164,7 +164,10 @@ fn place(i: u32) -> vec4<f32> {
         // La nappe qui quitte le bec se resserre en un filet, plus fin que celui du calcul et
         // qui s'amincit en accélérant.
         let thin = slim[i] * sqrt(F.jet.z / max(F.pivot.w * s, 0.3 * F.jet.z));
-        let xy = mix(out.xy, mix(F.jet.xy, before.xy, thin), smoothstep(0.0, F.jet.w, fallen));
+        // Le bord des billes, et non leur centre, doit suivre le contour du filet.
+        let wide = thin * (before.xy - F.jet.xy);
+        let inset = max(1.0 - 0.8 * F.time.w / max(length(wide), 1e-3), 0.0);
+        let xy = mix(out.xy, F.jet.xy + inset * wide, smoothstep(0.0, F.jet.w, fallen));
         let z = out.z - fallen;
         if (b.y == FLYING || z > after.z) { return vec4<f32>(xy, max(z, 0.0), 1.0); }
         before = vec3<f32>(xy, after.z);
@@ -175,30 +178,170 @@ fn place(i: u32) -> vec4<f32> {
 
 @vertex
 fn ball_vertex(@builtin(vertex_index) n: u32, @builtin(instance_index) i: u32) -> Ball {
-    var corners = array<vec2<f32>, 6>(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
+    let p = place_any(i);
+    if (p.w == 0.0) { return hidden(); }
+    return facing(n, i, p.xyz, F.time.w);
+}
+
+fn place_any(i: u32) -> vec4<f32> {
+    if (F.tilt.w > 0.0) { return place_in_cup(i); }
+    return place(i);
+}
+
+fn hidden() -> Ball {
     var out: Ball;
-    var p: vec4<f32>;
-    if (F.tilt.w > 0.0) { p = place_in_cup(i); } else { p = place(i); }
-    if (p.w == 0.0) { out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); return out; }
-    let to_eye = normalize(V.eye.xyz - p.xyz);
-    let side = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), to_eye) + vec3<f32>(1e-4, 0.0, 0.0));
-    out.uv = corners[n];
-    out.center = p.xyz;
-    out.color = V.palette[min(film_ids[i], 63u)].rgb;
-    out.clip = V.view_proj * vec4<f32>(p.xyz + F.time.w * (out.uv.x * side + out.uv.y * cross(to_eye, side)), 1.0);
+    out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     return out;
 }
 
-struct BallPixel { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 }
+// Carré tourné vers l'œil, de demi-côté `size`.
+fn facing(n: u32, i: u32, p: vec3<f32>, size: f32) -> Ball {
+    var corners = array<vec2<f32>, 6>(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
+    var out: Ball;
+    let to_eye = normalize(V.eye.xyz - p);
+    let side = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), to_eye) + vec3<f32>(1e-4, 0.0, 0.0));
+    out.uv = corners[n];
+    out.center = p;
+    out.color = V.palette[min(film_ids[i], 63u)].rgb;
+    out.clip = V.view_proj * vec4<f32>(p + size * (out.uv.x * side + out.uv.y * cross(to_eye, side)), 1.0);
+    return out;
+}
+
+// --- Surface continue, dans l'espace de l'écran (voir `surface.rs`) ---
+// Les profondeurs sont mesurées le long de l'axe de vue, en mm ; 0 : rien.
+struct Screen {
+    eye: vec4<f32>,     // w = taille de voxel (mm)
+    right: vec4<f32>,   // rayon vers le bord droit ; w = pixels par mm à 1 mm de l'œil
+    up: vec4<f32>,
+    forward: vec4<f32>,
+}
+@group(2) @binding(0) var<uniform> S: Screen;
+@group(2) @binding(1) var depth_map: texture_2d<f32>;
+@group(2) @binding(2) var color_map: texture_2d<f32>;
+
+struct BallDepth { @location(0) z: vec4<f32>, @builtin(frag_depth) depth: f32 }
 
 @fragment
-fn ball(v: Ball) -> BallPixel {
+fn ball_depth(v: Ball) -> BallDepth {
     let r2 = dot(v.uv, v.uv);
     if (r2 > 1.0) { discard; }
-    let to_eye = normalize(V.eye.xyz - v.center);
-    let side = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), to_eye) + vec3<f32>(1e-4, 0.0, 0.0));
-    let n = v.uv.x * side + v.uv.y * cross(to_eye, side) + sqrt(1.0 - r2) * to_eye;
-    let world = v.center + F.time.w * n;
+    let z = dot(v.center - S.eye.xyz, S.forward.xyz) - F.time.w * sqrt(1.0 - r2);
+    return BallDepth(vec4<f32>(z, 0.0, 0.0, 0.0), clamp(z / 1e4, 0.0, 1.0));
+}
+
+struct ScreenVary { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(linear, sample) uv: vec2<f32> }
+
+@vertex
+fn screen_vertex(@builtin(vertex_index) n: u32) -> ScreenVary {
+    let uv = vec2<f32>(f32((n << 1u) & 2u), f32(n & 2u));
+    return ScreenVary(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
+}
+
+fn depth_at(p: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(depth_map));
+    if (any(p < vec2<i32>(0)) || any(p >= size)) { return 0.0; }
+    return textureLoad(depth_map, p, 0).r;
+}
+
+// Lissage gaussien limité au même morceau de surface : l'écart de profondeur toléré suit la
+// pente en s'éloignant du centre, pour lisser aussi les surfaces vues de biais.
+fn blur(p: vec2<i32>, axis: vec2<i32>, sigma: f32, stride: i32) -> vec4<f32> {
+    let z0 = depth_at(p);
+    if (z0 == 0.0) { return vec4<f32>(0.0); }
+    let reach = 1.2 * S.eye.w;
+    var low = vec2<f32>(z0 - reach); var high = vec2<f32>(z0 + reach);
+    var pairs: array<f32, 17>;
+    var n = 0;
+    // Par paires symétriques : une pente ne décale pas la moyenne.
+    for (var k = 1; k <= 16 && f32(k * stride) <= 2.0 * sigma; k++) {
+        let v = vec2<f32>(depth_at(p + k * stride * axis), depth_at(p - k * stride * axis));
+        if (any(v == vec2<f32>(0.0)) || any(v < low) || any(v > high)) { break; }
+        low = min(low, v - reach); high = max(high, v + reach);
+        pairs[k] = v.x + v.y;
+        n = k;
+    }
+    // Près d'un bord, la gaussienne se resserre au lieu d'être coupée net : pas de stries.
+    let width = min(sigma, 0.5 * f32((n + 1) * stride));
+    var sum = z0; var weight = 1.0;
+    for (var k = 1; k <= n; k++) {
+        let d = f32(k * stride) / width;
+        let w = exp(-0.5 * d * d);
+        sum += w * pairs[k]; weight += 2.0 * w;
+    }
+    return vec4<f32>(sum / weight, 0.0, 0.0, 0.0);
+}
+fn sigma_at(p: vec2<i32>) -> f32 { return 1.1 * S.eye.w * S.right.w / max(depth_at(p), 1.0); }
+fn stride_for(sigma: f32) -> i32 { return max(1, i32(ceil(sigma / 8.0))); }
+
+fn wide(at: vec2<f32>, axis: vec2<i32>) -> vec4<f32> {
+    let sigma = sigma_at(vec2<i32>(at));
+    return blur(vec2<i32>(at), axis, sigma, stride_for(sigma));
+}
+// Dernière passe, pixel par pixel : efface la trame laissée par l'espacement des lectures.
+fn polish(at: vec2<f32>, axis: vec2<i32>) -> vec4<f32> {
+    return blur(vec2<i32>(at), axis, 1.5 * f32(stride_for(sigma_at(vec2<i32>(at)))), 1);
+}
+@fragment
+fn wide_x(v: ScreenVary) -> @location(0) vec4<f32> { return wide(v.clip.xy, vec2<i32>(1, 0)); }
+@fragment
+fn wide_y(v: ScreenVary) -> @location(0) vec4<f32> { return wide(v.clip.xy, vec2<i32>(0, 1)); }
+@fragment
+fn polish_x(v: ScreenVary) -> @location(0) vec4<f32> { return polish(v.clip.xy, vec2<i32>(1, 0)); }
+@fragment
+fn polish_y(v: ScreenVary) -> @location(0) vec4<f32> { return polish(v.clip.xy, vec2<i32>(0, 1)); }
+
+fn on_ray(p: vec2<f32>, z: f32) -> vec3<f32> {
+    let s = p / vec2<f32>(textureDimensions(depth_map)) * 2.0 - 1.0;
+    return S.eye.xyz + z * (S.forward.xyz + s.x * S.right.xyz - s.y * S.up.xyz);
+}
+
+const TINT_SIZE = 1.8; // voxels
+
+@vertex
+fn tint_vertex(@builtin(vertex_index) n: u32, @builtin(instance_index) i: u32) -> Ball {
+    let p = place_any(i);
+    if (p.w == 0.0) { return hidden(); }
+    // Loin derrière la surface visible : sans effet sur sa couleur.
+    let clip = V.view_proj * vec4<f32>(p.xyz, 1.0);
+    let at = vec2<f32>(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w) * vec2<f32>(textureDimensions(depth_map));
+    let z = depth_at(vec2<i32>(floor(at)));
+    if (z > 0.0 && dot(p.xyz - S.eye.xyz, S.forward.xyz) > z + 6.0 * S.eye.w) { return hidden(); }
+    return facing(n, i, p.xyz, TINT_SIZE * S.eye.w);
+}
+
+// Moyenne des couleurs des particules proches de la surface, jamais de leurs origines.
+@fragment
+fn tint(v: Ball) -> @location(0) vec4<f32> {
+    let z = depth_at(vec2<i32>(v.clip.xy));
+    if (z == 0.0) { discard; }
+    let d = (on_ray(v.clip.xy, z) - v.center) / S.eye.w;
+    let w = exp(-dot(d, d) / 0.36);
+    if (w < 1e-4) { discard; }
+    return vec4<f32>(v.color * w, w);
+}
+
+struct SurfacePixel { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 }
+
+// Pente de la surface le long d'un axe : le côté où la profondeur varie le moins.
+fn slope(p: vec2<i32>, z: f32, axis: vec2<i32>) -> vec3<f32> {
+    let here = vec2<f32>(p) + 0.5;
+    let a = depth_at(p + axis); let b = depth_at(p - axis);
+    let step = vec2<f32>(axis);
+    if (a != 0.0 && (b == 0.0 || abs(a - z) < abs(b - z))) { return on_ray(here + step, a) - on_ray(here, z); }
+    if (b != 0.0) { return on_ray(here, z) - on_ray(here - step, b); }
+    return on_ray(here + step, z) - on_ray(here, z);
+}
+
+@fragment
+fn surface(v: ScreenVary) -> SurfacePixel {
+    let at = v.uv * vec2<f32>(textureDimensions(depth_map));
+    let p = vec2<i32>(at);
+    let z = depth_at(p);
+    let c = textureLoad(color_map, p, 0);
+    if (z == 0.0 || c.a < 1e-4) { discard; }
+    let n = normalize(cross(slope(p, z, vec2<i32>(1, 0)), slope(p, z, vec2<i32>(0, 1))));
+    // Les billes dépassent de la vraie surface : on la recule d'autant, derrière le verre.
+    let world = on_ray(at, z + 0.45 * S.eye.w);
     let clip = V.view_proj * vec4<f32>(world, 1.0);
-    return BallPixel(shade(v.color, world, n), clip.z / clip.w);
+    return SurfacePixel(shade(c.rgb / c.a, world, n), clip.z / clip.w);
 }

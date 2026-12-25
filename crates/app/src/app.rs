@@ -111,6 +111,7 @@ pub struct Start {
     pub demo: Option<Tool>,
     /// Montre la coulée à cet instant (s) plutôt que la pièce.
     pub film_at: Option<f32>,
+    pub film_cup: bool,
 }
 
 /// Essai automatique : calcule en brouillon, enregistre une image de la fenêtre et quitte.
@@ -123,7 +124,7 @@ struct Capture {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Result<Self, String> {
-        let Start { model, capture, export, pitch, normal, demo, film_at } = start;
+        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup } = start;
         let rs = cc.wgpu_render_state.as_ref().ok_or("l'affichage 3D nécessite wgpu")?;
         style(&cc.egui_ctx);
         let mut app = Self {
@@ -144,7 +145,7 @@ impl App {
             mold: None,
             job: None,
             film: None,
-            player: Player { open: film_at.is_some(), playing: false, cup: true, time: film_at.unwrap_or(0.0) },
+            player: Player { open: film_at.is_some(), playing: false, cup: film_cup, time: film_at.unwrap_or(0.0) },
             outcome: None,
             error: None,
             cameras: [Orbit::new(pitch.unwrap_or(0.55)), Orbit::new(0.35)],

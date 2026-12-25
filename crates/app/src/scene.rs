@@ -1,5 +1,6 @@
 //! Rendu 3D de la pièce et du contenant dans les panneaux egui.
 
+use crate::surface::{Balls, Eye, Surface};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
@@ -56,7 +57,7 @@ impl Orbit {
         }
     }
 
-    fn matrices(&self, center: Vec3, radius: f32, aspect: f32) -> (Mat4, Vec3) {
+    fn matrices(&self, center: Vec3, radius: f32, aspect: f32) -> (Mat4, Eye) {
         let fov = 0.6f32;
         // Cadre la sphère englobante dans la plus petite dimension.
         let fit = radius / (fov * 0.5).sin() / aspect.min(1.0);
@@ -66,7 +67,11 @@ impl Orbit {
         let eye = center + dist * Vec3::new(cp * sy, -cp * cy, sp);
         let view = rh::view::look_at_mat4(eye, center, Vec3::Z);
         let near = (dist - radius * 1.5).max(dist * 0.02);
-        (rh::proj::directx::perspective(fov, aspect, near, dist + radius * 2.0) * view, eye)
+        let forward = (center - eye).normalize();
+        let right = forward.cross(Vec3::Z).normalize();
+        let tan = (0.5 * fov).tan();
+        let rays = Eye { position: eye, right: right * tan * aspect, up: right.cross(forward) * tan, forward };
+        (rh::proj::directx::perspective(fov, aspect, near, dist + radius * 2.0) * view, rays)
     }
 }
 
@@ -82,7 +87,8 @@ struct Pipelines {
     liquid: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    ball: wgpu::RenderPipeline,
+    /// Pose la surface du silicone, déjà calculée, dans l'image.
+    surface: wgpu::RenderPipeline,
     film_layout: wgpu::BindGroupLayout,
 }
 
@@ -125,6 +131,7 @@ struct FilmScene {
     /// Gobelet à l'instant affiché ; `None` une fois retiré ou masqué.
     glass: Option<Arc<Shape>>,
     whole: bool,
+    dx: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,6 +152,7 @@ pub struct Scene {
     groups: [wgpu::BindGroup; 3],
     contents: wgpu::Texture,
     film: Option<FilmScene>,
+    surface: Surface,
     result: ResultBuffers,
     part: Option<Arc<Shape>>,
     liquid: Option<Arc<Shape>>,
@@ -204,9 +212,10 @@ impl Scene {
                 entry(5, wgpu::ShaderStages::VERTEX, read),
             ],
         });
-        let film_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("film"),
-            bind_group_layouts: &[Some(&layout), Some(&film_layout)],
+        let surface = Surface::new(&device, &module, &layout, &film_layout);
+        let surface_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("surface"),
+            bind_group_layouts: &[Some(&layout), None, Some(&surface.layout)],
             immediate_size: 0,
         });
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
@@ -252,7 +261,7 @@ impl Scene {
             part: pipeline(&pl, "vertex", "part", None),
             liquid: pipeline(&pl, "vertex", "liquid", None),
             glass: pipeline(&pl, "vertex", "glass", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
-            ball: pipeline(&film_pl, "ball_vertex", "ball", None),
+            surface: pipeline(&surface_pl, "screen_vertex", "surface", None),
             layout,
             film_layout,
         });
@@ -291,6 +300,7 @@ impl Scene {
             encode_srgb: !rs.target_format.is_srgb(),
             device, queue, pipelines, uniforms, groups, contents, result,
             film: None,
+            surface,
             part: None, liquid: None, glass: None,
             cup: [1.0; 4],
             palette: [[0.5; 4]; MAX_COLORS],
@@ -408,7 +418,7 @@ impl Scene {
             let (lo, hi) = points.iter().fold((center - radius, center + radius), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
             let middle = 0.5 * (lo + hi);
             let reach = points.iter().map(|p| middle.distance(*p)).fold(middle.distance(center) + radius, f32::max);
-            FilmScene { tracks, pivot, center: middle, radius: reach, glass: None, whole: true }
+            FilmScene { tracks, pivot, center: middle, radius: reach, glass: None, whole: true, dx: film.mold.dx }
         });
     }
 
@@ -449,7 +459,7 @@ impl Scene {
             let [x, y, z] = track.corner;
             let uniform = FilmUniform {
                 corner: [x, y, z, track.step],
-                time: [t, track.times[frames[0]], track.times[frames[1]], 0.6 * track.dx],
+                time: [t, track.times[frames[0]], track.times[frames[1]], 0.8 * track.dx],
                 jet: [film.axis[0], film.axis[1], film.speed, (0.5 * film.fall_height).clamp(1.0, 30.0)],
                 pivot: [pivot.x, pivot.y, pivot.z, (GRAVITY * 1000.0) as f32],
                 tilt: if k == 0 { [c, s, lx, lz] } else { [0.0; 4] },
@@ -472,7 +482,7 @@ impl Scene {
     }
 
     /// Dessine un sujet dans `rect`, vu par `camera`.
-    pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, subject: Subject, camera: &Orbit) {
+    pub fn paint(&mut self, ui: &egui::Ui, rect: egui::Rect, subject: Subject, camera: &Orbit) {
         let shapes = match subject {
             Subject::Part => vec![(Material::Part, self.part.clone())],
             // Le moule apparaît comme du verre autour des billes.
@@ -488,25 +498,28 @@ impl Scene {
         };
         let aspect = rect.width() / rect.height().max(1.0);
         let slot = (subject == Subject::Cup) as usize;
-        self.set_view(slot, frame, camera, aspect);
+        let eye = self.set_view(slot, frame, camera, aspect);
         // Sans gobelet affiché, sa piste n'a rien à dessiner.
-        let balls = film.map_or(vec![], |f| f.tracks.iter().skip(f.glass.is_none() as usize).map(|t| (t.group.clone(), t.count)).collect());
-        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[slot].clone(), shapes, balls };
+        let balls: Option<(Balls, f32)> = film.map(|f| (f.tracks.iter().skip(f.glass.is_none() as usize).map(|t| (t.group.clone(), t.count)).collect(), f.dx));
+        let pixels = (rect.size() * ui.pixels_per_point()).into();
+        let surface = balls.map(|(balls, dx)| self.surface.render(&self.device, &self.queue, &self.groups[slot], (&balls, dx), eye, pixels));
+        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[slot].clone(), shapes, surface };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, draw));
     }
 
-    fn set_view(&self, slot: usize, (center, radius): (Vec3, f32), camera: &Orbit, aspect: f32) {
+    fn set_view(&self, slot: usize, (center, radius): (Vec3, f32), camera: &Orbit, aspect: f32) -> Eye {
         let (view_proj, eye) = camera.matrices(center, radius, aspect.max(0.05));
         let d = self.result.dim;
         let uniform = ViewUniform {
             view_proj,
-            eye: [eye.x, eye.y, eye.z, 1.0],
+            eye: [eye.position.x, eye.position.y, eye.position.z, 1.0],
             grid_origin: self.result.origin,
             grid_dim: [d[0], d[1], d[2], self.encode_srgb as u32],
             cup: self.cup,
             palette: self.palette,
         };
         self.queue.write_buffer(&self.uniforms[slot], 0, bytemuck::bytes_of(&uniform));
+        eye
     }
 
     /// Dessine la pièce hors écran, sur fond transparent. Renvoie des pixels RGBA (sRGB).
@@ -559,7 +572,7 @@ impl Scene {
             }),
             ..Default::default()
         });
-        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[2].clone(), shapes: vec![(Material::Part, part)], balls: vec![] };
+        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[2].clone(), shapes: vec![(Material::Part, part)], surface: None };
         draw.record(&mut pass.forget_lifetime());
         encoder.copy_texture_to_buffer(
             flat.as_image_copy(),
@@ -672,16 +685,16 @@ struct Draw {
     pipelines: Arc<Pipelines>,
     group: wgpu::BindGroup,
     shapes: Vec<(Material, Arc<Shape>)>,
-    balls: Vec<(wgpu::BindGroup, u32)>,
+    surface: Option<wgpu::BindGroup>,
 }
 
 impl Draw {
     fn record(&self, pass: &mut wgpu::RenderPass<'static>) {
         pass.set_bind_group(0, &self.group, &[]);
-        for (group, count) in &self.balls {
-            pass.set_pipeline(&self.pipelines.ball);
-            pass.set_bind_group(1, group, &[]);
-            pass.draw(0..6, 0..*count);
+        if let Some(group) = &self.surface {
+            pass.set_pipeline(&self.pipelines.surface);
+            pass.set_bind_group(2, group, &[]);
+            pass.draw(0..3, 0..1);
         }
         for (material, shape) in &self.shapes {
             pass.set_pipeline(match material {

@@ -190,7 +190,8 @@ fn stream(cup_end: &[Particle], cfg: &PourConfig, sched: &TiltSchedule, mold: &V
             q.affine[2][3] = (-v / mold.dx) as f32;
             out.push(q);
             ids.push((i, o.map(|v| v / radius)));
-            slim.push((real / radius) as f32);
+            // Les quelques particules hors du disque y sont ramenées.
+            slim.push((real / radius.max(o[0].hypot(o[1]))) as f32);
         }
     }
     (out, ids, slim)

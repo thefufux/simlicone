@@ -70,7 +70,7 @@ fn main() -> Result<(), String> {
         println!("{name:8}: {steps} pas en {s:.1} s ({:.2} ms/pas), résidu pression {res:.1e}", s * 1e3 / steps as f64);
     }
     if let Some(film) = &r.film {
-        println!("film     : {} images, {:.0} Mo", film.times.len(), film.bytes() as f64 / 1e6);
+        println!("film     : {} + {} images, {:.0} Mo", film.cup.times.len(), film.mold.times.len(), film.bytes() as f64 / 1e6);
     }
     println!("TOTAL    : {:.1} s", (r.cup_time + r.mold_time).as_secs_f64());
     println!("volume (ml) : versé {:.1}, resté {:.1}, débordé {:.1}, dans le moule {:.1}, cavité {:.1}",

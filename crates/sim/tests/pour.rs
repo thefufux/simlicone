@@ -36,11 +36,19 @@ fn small_pour_conserves_volume() {
 
     // Le film suit les mêmes particules, dans le même ordre, jusqu'à la position finale.
     let film = out.film.as_ref().unwrap();
-    assert_eq!(film.origins.len(), out.tracers.len());
-    let end = film.packed(film.times.len() - 1);
-    for (p, t) in end.iter().zip(&out.tracers) {
-        assert!((film.corner[2] as f64 + p[1] as f64 * film.step as f64 - t.position[2]).abs() < 0.01);
+    assert_eq!((film.origins.len(), film.from.len()), (out.total, out.tracers.len()));
+    let end = film.mold.packed(film.mold.times.len() - 1);
+    let mut far = 0;
+    for (j, (p, t)) in end.iter().zip(&out.tracers).enumerate() {
+        assert!((film.mold.corner[2] as f64 + p[1] as f64 * film.mold.step as f64 - t.position[2]).abs() < 0.01);
+        assert_eq!(film.origins[film.from[j] as usize].map(|v| v as f64), t.origin.map(|v| v as f32 as f64));
+        // Le silicone quitte le gobelet près du bec.
+        let [x, _, z, time] = film.mold.leave[j];
+        assert!((time as f64 - t.exit_time).abs() < 0.006);
+        far += (x.hypot(z) > 15.0) as usize;
     }
+    println!("sorties à plus de 15 mm du bec : {far} sur {}", end.len());
+    assert!(far < end.len() / 20);
 
     // Volume occupé dans la moitié basse, loin de la surface libre.
     let cells = (0..mold.cells.len()).filter(|&i| mold.cells[i] == Cell::Open && mold.center(i)[2] < 0.5 * h).count();

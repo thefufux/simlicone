@@ -36,9 +36,10 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 - Les parois du moule montent de 6 voxels au-dessus du bord pour que l'excédent se nivelle.
 - `SurfaceMap::color` et `pattern` (`scene.wgsl`) font le même calcul : les modifier ensemble.
 
-## Animation du remplissage (branche `animation-coulee`, prototype)
-- `film.rs` (`sim`) : positions sur 16 bits, 5 images/s, 1 Go au plus ; non enregistré dans le projet. Rejoué par `place` (`scene.wgsl`), qui interpole entre deux images et reconstruit le filet.
-- Le gobelet n'est pas animé. Un curseur egui avec `fixed_decimals` fige la lecture (il arrondit la valeur).
+## Animation de la coulée (branche `animation-coulee`)
+- `film.rs` (`sim`) : une piste par domaine (gobelet, moule), positions sur 16 bits, 5 images/s, 600 Mo au plus par piste ; non enregistré dans le projet. Une bille disparaît du gobelet à l'instant `leave.w`, où celle du moule prend le relais (`place_in_cup` et `place`, `scene.wgsl`).
+- Le filet est reconstruit en chute libre depuis le bec : la nappe s'y resserre par simple fondu, ce n'est pas un calcul.
+- Un curseur egui avec `fixed_decimals` fige la lecture (il arrondit la valeur).
 
 ## Commandes
 - `cargo test` (GPU requis)

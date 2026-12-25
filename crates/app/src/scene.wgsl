@@ -105,18 +105,20 @@ fn glass(v: Vary) -> @location(0) vec4<f32> {
     return vec4<f32>(encode(vec3<f32>(0.75, 0.80, 0.85)) * a, a);
 }
 
-// --- Film du remplissage : une bille par particule ---
+// --- Film de la coulée : une bille par particule, gobelet et moule dessinés séparément ---
 struct Film {
     corner: vec4<f32>, // coin du domaine (mm), w = pas de position (mm)
     time: vec4<f32>,   // instant affiché, image précédente, image suivante (s), rayon des billes (mm)
-    jet: vec4<f32>,    // hauteur (mm), vitesse (mm/s), pesanteur (mm/s²), durée de chute (s) du filet
-    axis: vec4<f32>,   // axe du filet (mm), imprécision des instants de sortie (s)
+    jet: vec4<f32>,    // axe du filet (mm), vitesse à l'arrivée (mm/s), chute avant d'être rond (mm)
+    pivot: vec4<f32>,  // bec dans le repère de la pièce (mm), w = pesanteur (mm/s²)
+    tilt: vec4<f32>,   // cosinus, sinus, bec dans le repère du gobelet (x, z) ; nul pour le moule
 }
 @group(1) @binding(0) var<uniform> F: Film;
 @group(1) @binding(1) var<storage, read> frame_a: array<vec2<u32>>;
 @group(1) @binding(2) var<storage, read> frame_b: array<vec2<u32>>;
-@group(1) @binding(3) var<storage, read> release: array<vec2<f32>>;
+@group(1) @binding(3) var<storage, read> leave: array<vec4<f32>>; // point et instant de sortie du gobelet
 @group(1) @binding(4) var<storage, read> film_ids: array<u32>;
+@group(1) @binding(5) var<storage, read> slim: array<f32>;
 
 const FLYING = 0xffffu;
 const GONE = 0xfffeu;
@@ -132,6 +134,19 @@ fn unpack(p: vec2<u32>) -> vec3<f32> {
     return F.corner.xyz + F.corner.w * vec3<f32>(f32(p.x & 0xffffu), f32(p.x >> 16u), f32(p.y));
 }
 
+// Bille du gobelet : elle disparaît à sa sortie, où celle du moule prend le relais.
+fn place_in_cup(i: u32) -> vec4<f32> {
+    let a = frame_a[i]; let b = frame_b[i];
+    let out = leave[i];
+    if (a.y == GONE || F.time.x >= out.w) { return vec4<f32>(0.0); }
+    var after = unpack(b);
+    var end = F.time.z;
+    if (b.y == GONE) { after = out.xyz; end = out.w; }
+    let p = mix(unpack(a), after, clamp((F.time.x - F.time.y) / max(end - F.time.y, 1e-3), 0.0, 1.0));
+    let x = p.x - F.tilt.z; let z = p.z - F.tilt.w;
+    return vec4<f32>(F.pivot.xyz + vec3<f32>(x * F.tilt.x + z * F.tilt.y, p.y, z * F.tilt.x - x * F.tilt.y), 1.0);
+}
+
 // Position à l'instant affiché ; w = 0 si la particule n'est pas visible.
 fn place(i: u32) -> vec4<f32> {
     let a = frame_a[i]; let b = frame_b[i];
@@ -141,18 +156,19 @@ fn place(i: u32) -> vec4<f32> {
     var start = F.time.y;
     let after = unpack(b);
     if (a.y == FLYING) {
-        // Dans le filet : chute libre jusqu'à la hauteur où l'image suivante la retrouve.
-        // Les sorties ne sont connues qu'au pas de temps près : on les étale pour un filet continu.
-        let leave = release[i].x - F.axis.z * fract(f32(i) * 0.61803);
-        let s = t - leave;
-        if (s < -F.jet.w) { return vec4<f32>(0.0); }
-        let z = F.jet.x - F.jet.y * s - 0.5 * F.jet.z * s * s;
-        // Le vrai filet est plus fin que celui du calcul, et s'amincit en accélérant.
-        let slim = release[i].y * sqrt(F.jet.y / max(F.jet.y + F.jet.z * s, 0.05 * F.jet.y));
-        before = vec3<f32>(mix(F.axis.xy, before.xy, slim), after.z);
-        if (b.y == FLYING || z > after.z) { return vec4<f32>(before.xy, z, 1.0); }
-        let drop = max(F.jet.x - after.z, 0.0);
-        start = leave + (sqrt(F.jet.y * F.jet.y + 2.0 * F.jet.z * drop) - F.jet.y) / F.jet.z;
+        // Chute libre depuis le bec, jusqu'à la hauteur où l'image suivante retrouve la particule.
+        let out = leave[i];
+        let s = t - out.w;
+        if (s < 0.0) { return vec4<f32>(0.0); }
+        let fallen = 0.5 * F.pivot.w * s * s;
+        // La nappe qui quitte le bec se resserre en un filet, plus fin que celui du calcul et
+        // qui s'amincit en accélérant.
+        let thin = slim[i] * sqrt(F.jet.z / max(F.pivot.w * s, 0.3 * F.jet.z));
+        let xy = mix(out.xy, mix(F.jet.xy, before.xy, thin), smoothstep(0.0, F.jet.w, fallen));
+        let z = out.z - fallen;
+        if (b.y == FLYING || z > after.z) { return vec4<f32>(xy, max(z, 0.0), 1.0); }
+        before = vec3<f32>(xy, after.z);
+        start = out.w + sqrt(2.0 * max(out.z - after.z, 0.0) / F.pivot.w);
     }
     return vec4<f32>(mix(before, after, clamp((t - start) / max(F.time.z - start, 1e-3), 0.0, 1.0)), 1.0);
 }
@@ -161,7 +177,8 @@ fn place(i: u32) -> vec4<f32> {
 fn ball_vertex(@builtin(vertex_index) n: u32, @builtin(instance_index) i: u32) -> Ball {
     var corners = array<vec2<f32>, 6>(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
     var out: Ball;
-    let p = place(i);
+    var p: vec4<f32>;
+    if (F.tilt.w > 0.0) { p = place_in_cup(i); } else { p = place(i); }
     if (p.w == 0.0) { out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); return out; }
     let to_eye = normalize(V.eye.xyz - p.xyz);
     let side = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), to_eye) + vec3<f32>(1e-4, 0.0, 0.0));

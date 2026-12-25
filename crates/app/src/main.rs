@@ -1,7 +1,7 @@
 //! Simlicone : aperçu d'une coulée de silicone multicolore.
 //! Usage : simlicone [modèle.stl|obj|projet.simlicone] [--capture image.png [--normale] [--angle radians]
 //!                  [--outil couches|verser|pinceau|batonnet]
-//!                  [--animation secondes]   montre le remplissage à cet instant
+//!                  [--animation secondes]   montre la coulée à cet instant
 //!                  [--export base]]   écrit base.png, base.ply, base.obj et base.simlicone
 
 mod app;

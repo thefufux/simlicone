@@ -1,37 +1,24 @@
-//! Images enregistrées pendant le remplissage du moule, pour rejouer la coulée.
+//! Images enregistrées pendant la coulée, pour la rejouer : vidage du gobelet, puis remplissage
+//! du moule. Le filet n'est pas simulé ; on garde de quoi le dessiner entre les deux.
 
 use crate::Particle;
+use simlicone_core::Container;
 use simlicone_geometry::VoxelGrid;
 
-/// Taille maximale des images en mémoire (octets) : au-delà, on enregistre moins souvent.
-const BUDGET: f64 = 1e9;
-/// Cote réservée : particule encore dans le filet, ou sortie du moule.
+/// Taille maximale des images d'une piste en mémoire (octets) : au-delà, on enregistre moins souvent.
+const BUDGET: f64 = 6e8;
+/// Cotes réservées : particule encore dans le filet, ou sortie du domaine.
 const FLYING: u16 = u16::MAX;
 const GONE: u16 = u16::MAX - 1;
+/// Instant de sortie d'une particule qui reste dans le gobelet.
+const NEVER: f32 = 1e30;
 
-/// Ce qu'il faut pour dessiner le filet, que le solveur ne simule pas.
+/// Positions successives d'un ensemble de particules, chacune gardant son rang.
 #[derive(Clone, Debug)]
-pub struct Jet {
-    /// Par particule : vrai rayon du filet, rapporté à celui du calcul.
-    pub slim: Vec<f32>,
-    /// Point visé (mm).
-    pub axis: [f32; 2],
-    /// Vitesse à l'arrivée, vers le bas (mm/s).
-    pub speed: f32,
-    /// Précision des instants de sortie du gobelet (s).
-    pub spread: f32,
-}
-
-/// Positions successives des particules sorties du gobelet. Chacune garde son rang.
-#[derive(Clone, Debug)]
-pub struct Film {
-    /// Origine dans le contenant (mm).
-    pub origins: Vec<[f32; 3]>,
-    /// Instant de passage à la hauteur `top` (s).
-    pub release: Vec<f32>,
-    /// Hauteur du filet à cet instant (mm).
-    pub top: f32,
-    pub jet: Jet,
+pub struct Track {
+    /// Point (mm) et instant (s) où chaque particule quitte le gobelet. Repère du gobelet pour
+    /// la piste du gobelet ; écart au bec, moule droit, pour celle du moule.
+    pub leave: Vec<[f32; 4]>,
     /// Coin du domaine (mm) et taille d'un pas de position (mm).
     pub corner: [f32; 3],
     pub step: f32,
@@ -42,22 +29,21 @@ pub struct Film {
     interval: f64,
 }
 
-impl Film {
-    pub fn new(grid: &VoxelGrid, falling: &[Particle], origins: Vec<[f32; 3]>, jet: Jet, duration: f64, rate: f64) -> Self {
+impl Track {
+    pub fn new(grid: &VoxelGrid, particles: &[Particle], duration: f64, rate: f64) -> Self {
         let size = grid.dim.into_iter().max().unwrap() as f64 * grid.dx;
-        let frame = std::mem::size_of_val(&[[0u16; 3]]) * falling.len();
-        Self {
-            origins,
-            release: falling.iter().map(|p| p.state).collect(),
-            top: falling.first().map_or(0.0, |p| (grid.origin[2] + p.pos[2] as f64 * grid.dx) as f32),
-            jet,
+        let frame = std::mem::size_of::<[u16; 3]>() * particles.len();
+        let mut track = Self {
+            leave: vec![[0.0, 0.0, 0.0, NEVER]; particles.len()],
             corner: grid.origin.map(|v| v as f32),
             step: (size / (GONE - 1) as f64) as f32,
             dx: grid.dx as f32,
             times: Vec::new(),
             frames: Vec::new(),
             interval: (1.0 / rate).max(duration * frame as f64 / BUDGET),
-        }
+        };
+        track.push(0.0, particles);
+        track
     }
 
     /// Vrai s'il est temps d'enregistrer une nouvelle image.
@@ -75,19 +61,14 @@ impl Film {
         self.times.push(time as f32);
     }
 
-    /// Le premier silicone quitte le gobelet peu après cet instant.
-    pub fn start(&self) -> f32 {
-        let first = self.release.iter().copied().fold(f32::MAX, f32::min);
-        (first - 0.3).clamp(0.0, self.duration())
-    }
-
     pub fn duration(&self) -> f32 {
         self.times.last().copied().unwrap_or(0.0)
     }
 
     /// Images encadrant l'instant `t`.
     pub fn around(&self, t: f32) -> [usize; 2] {
-        let b = self.times.partition_point(|&x| x <= t).clamp(1.min(self.times.len() - 1), self.times.len() - 1);
+        let last = self.times.len() - 1;
+        let b = self.times.partition_point(|&x| x <= t).clamp(1.min(last), last);
         [b.saturating_sub(1), b]
     }
 
@@ -98,6 +79,65 @@ impl Film {
 
     pub fn bytes(&self) -> usize {
         self.frames.iter().map(|f| std::mem::size_of_val(&f[..])).sum()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Film {
+    pub cup: Track,
+    pub mold: Track,
+    /// Origine dans le contenant de chaque particule du gobelet (mm).
+    pub origins: Vec<[f32; 3]>,
+    /// Rang dans le gobelet de chaque particule du moule.
+    pub from: Vec<u32>,
+    pub container: Container,
+    /// Inclinaison du gobelet (rad) à chaque image de `cup`.
+    pub tilts: Vec<f32>,
+    /// Hauteur du bec au-dessus du bord du moule, et point visé (mm).
+    pub fall_height: f32,
+    pub axis: [f32; 2],
+    /// Vitesse du filet à l'arrivée (mm/s).
+    pub speed: f32,
+    /// Par particule du moule : vrai rayon du filet, rapporté à celui du calcul.
+    pub slim: Vec<f32>,
+}
+
+/// Bec du gobelet dans son propre repère (x, z) : il verse vers +x.
+pub fn lip(c: &Container) -> [f64; 2] {
+    [0.5 * c.top_diameter, c.height]
+}
+
+/// Du repère du gobelet à celui de la pièce, gobelet incliné de `tilt` et bec à l'origine.
+pub fn tilted(c: &Container, tilt: f64, p: [f64; 3]) -> [f64; 3] {
+    let ([lx, lz], (s, co)) = (lip(c), tilt.sin_cos());
+    let (x, z) = (p[0] - lx, p[2] - lz);
+    [x * co + z * s, p[1], z * co - x * s]
+}
+
+impl Film {
+    pub fn duration(&self) -> f32 {
+        self.mold.duration()
+    }
+
+    /// Le premier silicone quitte le gobelet peu après cet instant.
+    pub fn first_drop(&self) -> f32 {
+        let first = self.mold.leave.iter().map(|l| l[3]).fold(f32::MAX, f32::min);
+        (first - 0.2).clamp(0.0, self.duration())
+    }
+
+    /// Inclinaison du gobelet à l'instant `t` ; `None` une fois le gobelet retiré.
+    pub fn tilt(&self, t: f32) -> Option<f32> {
+        if t > self.cup.duration() {
+            return None;
+        }
+        let [a, b] = self.cup.around(t);
+        let (ta, tb) = (self.cup.times[a], self.cup.times[b]);
+        let f = ((t - ta) / (tb - ta).max(1e-3)).clamp(0.0, 1.0);
+        Some(self.tilts[a] + (self.tilts[b] - self.tilts[a]) * f)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.cup.bytes() + self.mold.bytes()
     }
 }
 
@@ -112,18 +152,28 @@ mod tests {
         let mut parts = vec![Particle::at_rest([1.25, 19.5, 28.5]); 3];
         parts[1].state = 2.0;
         parts[2].state = -1.0;
-        let mut film = Film::new(&grid, &parts, vec![[0.0; 3]; 3], Jet { slim: vec![1.0; 3], axis: [0.0; 2], speed: 1000.0, spread: 0.005 }, 10.0, 5.0);
-        for t in [0.0, 0.2, 0.4] {
-            assert!(film.due(t));
-            film.push(t, &parts);
-            assert!(!film.due(t + 0.1));
+        let mut track = Track::new(&grid, &parts, 10.0, 5.0);
+        for t in [0.2, 0.4] {
+            assert!(!track.due(t - 0.1) && track.due(t));
+            track.push(t, &parts);
         }
-        assert_eq!((film.around(0.0), film.around(0.3), film.around(9.0)), ([0, 1], [1, 2], [1, 2]));
-        let p = film.packed(1);
-        let mm = |v: u32, a: usize| film.corner[a] + v as f32 * film.step;
+        assert_eq!((track.around(0.0), track.around(0.3), track.around(9.0)), ([0, 1], [1, 2], [1, 2]));
+        let p = track.packed(1);
+        let mm = |v: u32, a: usize| track.corner[a] + v as f32 * track.step;
         assert!((mm(p[0][0] & 0xffff, 0) - (-7.5 + 1.25 * 1.5)).abs() < 1e-3);
         assert!((mm(p[0][0] >> 16, 1) - (-15.0 + 19.5 * 1.5)).abs() < 1e-3);
         assert!((mm(p[0][1], 2) - 28.5 * 1.5).abs() < 1e-3);
         assert_eq!((p[1][1], p[2][1]), (0xffff, 0xfffe));
+    }
+
+    #[test]
+    fn cup_turns_around_its_lip() {
+        let c = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
+        for tilt in [0.0, 1.0, 2.3] {
+            assert!(near(tilted(&c, tilt, [40.0, 0.0, 100.0]), [0.0; 3]));
+        }
+        // Couché à 90°, le fond part à l'opposé du sens de versement.
+        assert!(near(tilted(&c, std::f64::consts::FRAC_PI_2, [40.0, 5.0, 0.0]), [-100.0, 5.0, 0.0]));
     }
 }

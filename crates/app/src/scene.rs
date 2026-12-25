@@ -6,7 +6,7 @@ use eframe::egui_wgpu::{self, wgpu};
 use glam::{Mat4, Vec3, camera::rh};
 use simlicone_core::{Container, Contents, GRAVITY};
 use simlicone_geometry::Mesh;
-use simlicone_sim::{film::Film, surface::SurfaceMap};
+use simlicone_sim::{film::{Film, Track, tilted}, surface::SurfaceMap};
 use std::sync::Arc;
 
 pub const DEPTH_BITS: u8 = 32;
@@ -100,24 +100,38 @@ struct FilmUniform {
     corner: [f32; 4],
     time: [f32; 4],
     jet: [f32; 4],
-    axis: [f32; 4],
+    pivot: [f32; 4],
+    tilt: [f32; 4],
 }
 
-/// Film chargé sur le GPU : seulement les deux images qui encadrent l'instant affiché.
-struct FilmBuffers {
+/// Piste du film chargée sur le GPU : seulement les deux images qui encadrent l'instant affiché.
+struct TrackBuffers {
     uniform: wgpu::Buffer,
     frames: [wgpu::Buffer; 2],
     ids: wgpu::Buffer,
     group: wgpu::BindGroup,
     count: u32,
-    shown: Option<[usize; 2]>,
+    shown: [usize; 2],
+}
+
+struct FilmScene {
+    /// Gobelet, puis moule.
+    tracks: [TrackBuffers; 2],
+    /// Bec dans le repère de la pièce (mm).
+    pivot: Vec3,
+    /// Sphère contenant le moule et tout le geste.
+    center: Vec3,
+    radius: f32,
+    /// Gobelet à l'instant affiché ; `None` une fois retiré ou masqué.
+    glass: Option<Arc<Shape>>,
+    whole: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
     Part,
     Cup,
-    /// Remplissage du moule, à l'instant donné à `show_film`.
+    /// Coulée, à l'instant donné à `show_film`.
     Film,
 }
 
@@ -130,7 +144,7 @@ pub struct Scene {
     uniforms: [wgpu::Buffer; 3],
     groups: [wgpu::BindGroup; 3],
     contents: wgpu::Texture,
-    film: Option<FilmBuffers>,
+    film: Option<FilmScene>,
     result: ResultBuffers,
     part: Option<Arc<Shape>>,
     liquid: Option<Arc<Shape>>,
@@ -187,6 +201,7 @@ impl Scene {
                 entry(2, wgpu::ShaderStages::VERTEX, read),
                 entry(3, wgpu::ShaderStages::VERTEX, read),
                 entry(4, wgpu::ShaderStages::VERTEX, read),
+                entry(5, wgpu::ShaderStages::VERTEX, read),
             ],
         });
         let film_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -316,19 +331,13 @@ impl Scene {
     pub fn set_cup(&mut self, c: &Container, level: f64) {
         self.cup[0] = Contents::radius(c) as f32;
         self.cup[1] = c.height as f32;
-        let wall = 1.0;
         self.liquid = self.shape(lathe(&[
             [0.0, 0.0],
             [c.radius_at(0.0), 0.0],
             [c.radius_at(level), level],
             [0.0, level],
         ]));
-        self.glass = self.shape(lathe(&[
-            [0.0, -wall],
-            [c.radius_at(0.0) + wall, -wall],
-            [c.radius_at(c.height) + wall, c.height],
-            [c.radius_at(c.height), c.height],
-        ]));
+        self.glass = self.shape(lathe(&glass_profile(c)));
     }
 
     pub fn set_contents(&mut self, contents: &Contents) {
@@ -359,56 +368,94 @@ impl Scene {
         self.queue.write_buffer(&self.result.ids, 0, bytemuck::cast_slice(ids));
     }
 
-    /// Charge ou retire le film du remplissage ; les couleurs viennent ensuite par `set_film_ids`.
-    pub fn set_film(&mut self, film: Option<&Film>) {
-        self.film = film.map(|film| {
-            let empty = vec![[0u32; 2]; film.origins.len()];
-            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("film"),
-                size: std::mem::size_of::<FilmUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let frames = [0, 1].map(|_| storage(&self.device, &self.queue, &empty));
-            let ids = storage(&self.device, &self.queue, &vec![0u32; film.origins.len()]);
-            let falls: Vec<[f32; 2]> = film.release.iter().zip(&film.jet.slim).map(|(t, s)| [*t, *s]).collect();
-            let release = storage(&self.device, &self.queue, &falls);
-            let buffers = [&uniform, &frames[0], &frames[1], &release, &ids];
-            let entries: Vec<_> = (0..).zip(buffers).map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }).collect();
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("film"),
-                layout: &self.pipelines.film_layout,
-                entries: &entries,
-            });
-            FilmBuffers { uniform, frames, ids, group, count: film.origins.len() as u32, shown: None }
+    fn track(&self, track: &Track, leave: &[[f32; 4]], slim: &[f32]) -> TrackBuffers {
+        let count = leave.len();
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("film"),
+            size: std::mem::size_of::<FilmUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shown = track.around(0.0);
+        let frames = shown.map(|i| storage(&self.device, &self.queue, &track.packed(i)));
+        let ids = storage(&self.device, &self.queue, &vec![0u32; count]);
+        let leave = storage(&self.device, &self.queue, leave);
+        let slim = storage(&self.device, &self.queue, slim);
+        let buffers = [&uniform, &frames[0], &frames[1], &leave, &ids, &slim];
+        let entries: Vec<_> = (0..).zip(buffers).map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }).collect();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("film"),
+            layout: &self.pipelines.film_layout,
+            entries: &entries,
+        });
+        TrackBuffers { uniform, frames, ids, group, count: count as u32, shown }
+    }
+
+    /// Charge ou retire le film de la coulée ; les couleurs viennent ensuite par `set_film_ids`.
+    /// `rim` : hauteur du bord du moule (mm).
+    pub fn set_film(&mut self, film: Option<(&Film, f64)>) {
+        self.film = film.map(|(film, rim)| {
+            let pivot = Vec3::new(film.axis[0], film.axis[1], rim as f32 + film.fall_height);
+            let leave: Vec<[f32; 4]> = film.mold.leave.iter().map(|l| [l[0] + pivot.x, l[1] + pivot.y, l[2] + pivot.z, l[3]]).collect();
+            let tracks = [self.track(&film.cup, &film.cup.leave, &[0.0]), self.track(&film.mold, &leave, &film.slim)];
+            // Cadrage fixe, valable pour tout le geste.
+            let outline = lathe(&glass_profile(&film.container));
+            let mut points: Vec<Vec3> = Vec::new();
+            for tilt in film.tilts.iter().step_by(5).chain(film.tilts.last()) {
+                points.extend(outline.iter().step_by(7).map(|v| pivot + lean(&film.container, *tilt, v.pos)));
+            }
+            let (center, radius) = self.part.as_ref().map_or((Vec3::ZERO, 1.0), |p| (p.center, p.radius));
+            let (lo, hi) = points.iter().fold((center - radius, center + radius), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            let middle = 0.5 * (lo + hi);
+            let reach = points.iter().map(|p| middle.distance(*p)).fold(middle.distance(center) + radius, f32::max);
+            FilmScene { tracks, pivot, center: middle, radius: reach, glass: None, whole: true }
         });
     }
 
-    pub fn set_film_ids(&mut self, ids: &[u32]) {
+    /// Couleur de chaque particule du gobelet, puis du moule.
+    pub fn set_film_ids(&mut self, ids: [&[u32]; 2]) {
         if let Some(f) = &self.film {
-            self.queue.write_buffer(&f.ids, 0, bytemuck::cast_slice(ids));
+            for (track, ids) in f.tracks.iter().zip(ids) {
+                self.queue.write_buffer(&track.ids, 0, bytemuck::cast_slice(ids));
+            }
         }
     }
 
-    /// Prépare l'affichage du film à l'instant `t` (s).
-    pub fn show_film(&mut self, film: &Film, t: f32) {
-        let Some(f) = &mut self.film else { return };
-        let frames = film.around(t);
-        for k in 0..2 {
-            if f.shown.is_none_or(|s| s[k] != frames[k]) {
-                self.queue.write_buffer(&f.frames[k], 0, bytemuck::cast_slice(&film.packed(frames[k])));
+    /// Prépare l'affichage du film à l'instant `t` (s). `whole` : avec le gobelet.
+    pub fn show_film(&mut self, film: &Film, t: f32, whole: bool) {
+        let tilt = film.tilt(t).filter(|_| whole);
+        let Some(pivot) = self.film.as_ref().map(|f| f.pivot) else { return };
+        let glass = tilt.and_then(|tilt| {
+            let mut mesh = lathe(&glass_profile(&film.container));
+            for v in &mut mesh {
+                let tip = lean(&film.container, tilt, [v.pos[0] + v.normal[0], v.pos[1] + v.normal[1], v.pos[2] + v.normal[2]]);
+                let base = lean(&film.container, tilt, v.pos);
+                (v.pos, v.normal) = ((pivot + base).into(), (tip - base).into());
             }
+            self.shape(mesh)
+        });
+        let f = self.film.as_mut().unwrap();
+        (f.glass, f.whole) = (glass, whole);
+        let (s, c) = tilt.unwrap_or(0.0).sin_cos();
+        let [lx, lz] = simlicone_sim::film::lip(&film.container).map(|v| v as f32);
+        for (k, (buffers, track)) in f.tracks.iter_mut().zip([&film.cup, &film.mold]).enumerate() {
+            let frames = track.around(t);
+            for (n, &frame) in frames.iter().enumerate() {
+                if buffers.shown[n] != frame {
+                    self.queue.write_buffer(&buffers.frames[n], 0, bytemuck::cast_slice(&track.packed(frame)));
+                }
+            }
+            buffers.shown = frames;
+            let [x, y, z] = track.corner;
+            let uniform = FilmUniform {
+                corner: [x, y, z, track.step],
+                time: [t, track.times[frames[0]], track.times[frames[1]], 0.6 * track.dx],
+                jet: [film.axis[0], film.axis[1], film.speed, (0.5 * film.fall_height).clamp(1.0, 30.0)],
+                pivot: [pivot.x, pivot.y, pivot.z, (GRAVITY * 1000.0) as f32],
+                tilt: if k == 0 { [c, s, lx, lz] } else { [0.0; 4] },
+            };
+            self.queue.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
         }
-        f.shown = Some(frames);
-        let g = (GRAVITY * 1000.0) as f32;
-        let [x, y, z] = film.corner;
-        let uniform = FilmUniform {
-            corner: [x, y, z, film.step],
-            time: [t, film.times[frames[0]], film.times[frames[1]], 0.6 * film.dx],
-            jet: [film.top, film.jet.speed, g, film.jet.speed / g],
-            axis: [film.jet.axis[0], film.jet.axis[1], film.jet.spread, 0.0],
-        };
-        self.queue.write_buffer(&f.uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
     pub fn set_palette(&mut self, colors: impl ExactSizeIterator<Item = [u8; 3]>) {
@@ -429,21 +476,27 @@ impl Scene {
         let shapes = match subject {
             Subject::Part => vec![(Material::Part, self.part.clone())],
             // Le moule apparaît comme du verre autour des billes.
-            Subject::Film => vec![(Material::Glass, self.part.clone())],
+            Subject::Film => vec![(Material::Glass, self.part.clone()), (Material::Glass, self.film.as_ref().and_then(|f| f.glass.clone()))],
             Subject::Cup => vec![(Material::Liquid, self.liquid.clone()), (Material::Glass, self.glass.clone())],
         };
         let shapes: Vec<_> = shapes.into_iter().filter_map(|(m, s)| Some((m, s?))).collect();
-        let Some((_, frame)) = shapes.last() else { return };
+        let Some((_, last)) = shapes.last() else { return };
+        let film = self.film.as_ref().filter(|_| subject == Subject::Film);
+        let frame = match film {
+            Some(f) if f.whole => (f.center, f.radius),
+            _ => (last.center, last.radius),
+        };
         let aspect = rect.width() / rect.height().max(1.0);
         let slot = (subject == Subject::Cup) as usize;
         self.set_view(slot, frame, camera, aspect);
-        let balls = self.film.as_ref().filter(|_| subject == Subject::Film).map(|f| (f.group.clone(), f.count));
+        // Sans gobelet affiché, sa piste n'a rien à dessiner.
+        let balls = film.map_or(vec![], |f| f.tracks.iter().skip(f.glass.is_none() as usize).map(|t| (t.group.clone(), t.count)).collect());
         let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[slot].clone(), shapes, balls };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, draw));
     }
 
-    fn set_view(&self, slot: usize, frame: &Shape, camera: &Orbit, aspect: f32) {
-        let (view_proj, eye) = camera.matrices(frame.center, frame.radius, aspect.max(0.05));
+    fn set_view(&self, slot: usize, (center, radius): (Vec3, f32), camera: &Orbit, aspect: f32) {
+        let (view_proj, eye) = camera.matrices(center, radius, aspect.max(0.05));
         let d = self.result.dim;
         let uniform = ViewUniform {
             view_proj,
@@ -464,7 +517,7 @@ impl Scene {
             wgpu::TextureFormat::Bgra8Unorm => true,
             other => return Err(format!("format d'écran non pris en charge pour l'export : {other:?}")),
         };
-        self.set_view(2, &part, camera, w as f32 / h as f32);
+        self.set_view(2, (part.center, part.radius), camera, w as f32 / h as f32);
         let texture = |samples, format, usage| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("export"),
@@ -506,7 +559,7 @@ impl Scene {
             }),
             ..Default::default()
         });
-        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[2].clone(), shapes: vec![(Material::Part, part)], balls: None };
+        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[2].clone(), shapes: vec![(Material::Part, part)], balls: vec![] };
         draw.record(&mut pass.forget_lifetime());
         encoder.copy_texture_to_buffer(
             flat.as_image_copy(),
@@ -571,6 +624,21 @@ fn groups(
     })
 }
 
+fn glass_profile(c: &Container) -> [[f64; 2]; 4] {
+    let wall = 1.0;
+    [
+        [0.0, -wall],
+        [c.radius_at(0.0) + wall, -wall],
+        [c.radius_at(c.height) + wall, c.height],
+        [c.radius_at(c.height), c.height],
+    ]
+}
+
+/// Point du gobelet incliné, par rapport à son bec.
+fn lean(c: &Container, tilt: f32, p: [f32; 3]) -> Vec3 {
+    Vec3::from(tilted(c, tilt as f64, p.map(|v| v as f64)).map(|v| v as f32))
+}
+
 /// Surface de révolution autour de z, profil (rayon, hauteur) à arêtes vives.
 fn lathe(profile: &[[f64; 2]]) -> Vec<Vertex> {
     const TURNS: usize = 96;
@@ -604,13 +672,13 @@ struct Draw {
     pipelines: Arc<Pipelines>,
     group: wgpu::BindGroup,
     shapes: Vec<(Material, Arc<Shape>)>,
-    balls: Option<(wgpu::BindGroup, u32)>,
+    balls: Vec<(wgpu::BindGroup, u32)>,
 }
 
 impl Draw {
     fn record(&self, pass: &mut wgpu::RenderPass<'static>) {
         pass.set_bind_group(0, &self.group, &[]);
-        if let Some((group, count)) = &self.balls {
+        for (group, count) in &self.balls {
             pass.set_pipeline(&self.pipelines.ball);
             pass.set_bind_group(1, group, &[]);
             pass.draw(0..6, 0..*count);

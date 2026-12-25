@@ -56,7 +56,7 @@ pub struct App {
     part: Option<Part>,
     mold: Option<Result<Arc<Mold>, String>>,
     job: Option<(Job, Settings, f64)>,
-    /// Remplissage enregistré par le dernier calcul ; absent d'un projet rouvert.
+    /// Coulée enregistrée par le dernier calcul ; absente d'un projet rouvert.
     film: Option<Film>,
     player: Player,
     outcome: Option<Outcome>,
@@ -78,11 +78,12 @@ pub struct App {
     title: String,
 }
 
-/// Lecture du film du remplissage.
-#[derive(Default)]
+/// Lecture du film de la coulée.
 struct Player {
     open: bool,
     playing: bool,
+    /// Montre aussi le gobelet.
+    cup: bool,
     time: f32,
 }
 
@@ -108,7 +109,7 @@ pub struct Start {
     pub pitch: Option<f32>,
     pub normal: bool,
     pub demo: Option<Tool>,
-    /// Montre le remplissage à cet instant (s) plutôt que la pièce.
+    /// Montre la coulée à cet instant (s) plutôt que la pièce.
     pub film_at: Option<f32>,
 }
 
@@ -143,7 +144,7 @@ impl App {
             mold: None,
             job: None,
             film: None,
-            player: Player { open: film_at.is_some(), playing: false, time: film_at.unwrap_or(0.0) },
+            player: Player { open: film_at.is_some(), playing: false, cup: true, time: film_at.unwrap_or(0.0) },
             outcome: None,
             error: None,
             cameras: [Orbit::new(pitch.unwrap_or(0.55)), Orbit::new(0.35)],
@@ -263,7 +264,8 @@ impl App {
     }
 
     fn set_film(&mut self, film: Option<Film>) {
-        self.scene.set_film(film.as_ref());
+        let rim = self.mold().map_or(0.0, |m| m.height);
+        self.scene.set_film(film.as_ref().map(|f| (f, rim)));
         self.film = film;
     }
 
@@ -283,7 +285,8 @@ impl App {
         self.scene.set_ids(&o.map.ids(contents));
         if let Some(film) = &self.film {
             let ids: Vec<u32> = film.origins.iter().map(|o| contents.id_at(o.map(|v| v as f64)) as u32).collect();
-            self.scene.set_film_ids(&ids);
+            let landed: Vec<u32> = film.from.iter().map(|&i| ids[i as usize]).collect();
+            self.scene.set_film_ids([&ids, &landed]);
         }
     }
 
@@ -516,7 +519,7 @@ impl App {
         ui.horizontal(|ui| {
             if self.film.is_some() {
                 ui.selectable_value(&mut self.player.open, false, RichText::new("Pièce démoulée").heading());
-                ui.selectable_value(&mut self.player.open, true, RichText::new("Remplissage").heading());
+                ui.selectable_value(&mut self.player.open, true, RichText::new("Coulée").heading());
             } else {
                 ui.heading(RichText::new("Pièce démoulée").strong());
             }
@@ -557,8 +560,8 @@ impl App {
 
     fn film_view(&mut self, ui: &mut egui::Ui, size: egui::Vec2) {
         let Some(film) = &self.film else { return };
-        let (begin, end) = (film.start(), film.duration());
         let p = &mut self.player;
+        let (begin, end) = (if p.cup { 0.0 } else { film.first_drop() }, film.duration());
         if p.playing {
             // Plafonné : une image en retard ne doit pas faire sauter la lecture.
             p.time += ui.input(|i| i.stable_dt).min(0.1);
@@ -566,7 +569,7 @@ impl App {
             ui.ctx().request_repaint();
         }
         p.time = p.time.clamp(begin, end);
-        self.scene.show_film(film, p.time);
+        self.scene.show_film(film, p.time, p.cup);
         self.viewport(ui, size, Subject::Film);
         ui.horizontal(|ui| {
             let p = &mut self.player;
@@ -576,6 +579,7 @@ impl App {
                     p.time = begin;
                 }
             }
+            ui.checkbox(&mut p.cup, "Gobelet");
             ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(60.0);
             // Pas de `fixed_decimals` : il arrondirait l'instant à chaque image et figerait la lecture.
             let slider = egui::Slider::new(&mut p.time, begin..=end).custom_formatter(|v, _| format!("{v:.1} s"));

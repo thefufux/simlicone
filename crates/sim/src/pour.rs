@@ -1,6 +1,6 @@
 //! Coulée par inclinaison : vidage du gobelet, filet en chute, remplissage du moule.
 
-use crate::{Gpu, film::{Film, Jet}, Particle, Solver, SolverConfig, fill};
+use crate::{Gpu, film::{Film, Track, tilted}, Particle, Solver, SolverConfig, fill};
 use simlicone_core::{Container, GRAVITY, Silicone};
 use simlicone_geometry::{Cell, VoxelGrid, voxelize_container};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ pub struct PourConfig {
     /// Rayon minimal du filet à l'impact (voxels). À 1, le motif se brouille ; de 2 à 3, seul le
     /// détail du dessus change.
     pub min_stream_radius: f64,
-    /// Images enregistrées par seconde de remplissage ; 0 : aucune.
+    /// Images enregistrées par seconde de coulée ; 0 : aucune.
     pub film_rate: f64,
 }
 
@@ -62,7 +62,7 @@ pub struct PourResult {
     pub mold_time: Duration,
     pub residuals: [f32; 2],
     pub viscosity_iters: usize,
-    /// Images du remplissage, si elles ont été demandées.
+    /// Images de la coulée, si elles ont été demandées.
     pub film: Option<Film>,
 }
 
@@ -228,13 +228,13 @@ pub fn simulate(
     // Petits lots : l'interface partage le GPU et doit rester fluide.
     const CHUNK: usize = 8;
     let cup_steps = ((cfg.pour_time + 1.0 + cfg.drain_time) / cfg.dt[0]).ceil() as usize;
-    let mut run = |s: &mut Solver, dt: f64, steps: usize, span: [f64; 2], g: &dyn Fn(f64) -> [f64; 3], film: &mut Option<Film>| {
+    let mut run = |s: &mut Solver, dt: f64, steps: usize, span: [f64; 2], g: &dyn Fn(f64) -> [f64; 3], track: &mut Option<Track>| {
         for first in (0..steps).step_by(CHUNK) {
             let n = CHUNK.min(steps - first);
             let batch: Vec<_> = (0..n).map(|i| g((first + i + 1) as f64 * dt)).collect();
             s.advance(&batch);
-            if let Some(film) = film.as_mut().filter(|f| f.due(s.time())) {
-                film.push(s.time(), &s.particles());
+            if let Some(track) = track.as_mut().filter(|f| f.due(s.time())) {
+                track.push(s.time(), &s.particles());
             }
             if !progress(span[0] + (span[1] - span[0]) * (first + n) as f64 / steps as f64) {
                 return Err("simulation annulée".to_string());
@@ -249,9 +249,20 @@ pub fn simulate(
     let split = [steps[0] / all, (steps[0] + steps[1]) / all];
 
     let clock = Instant::now();
+    let film_rate = Some(cfg.film_rate).filter(|r| *r > 0.0);
+    let mut cup_track = film_rate.map(|r| Track::new(&cup, &start, cup_steps as f64 * cfg.dt[0], r));
     let mut solver = Solver::new(gpu, &cup, &start, solver_cfg);
-    run(&mut solver, cfg.dt[0], cup_steps, [0.0, split[0]], &|t| sched.gravity(t), &mut None)?;
+    run(&mut solver, cfg.dt[0], cup_steps, [0.0, split[0]], &|t| sched.gravity(t), &mut cup_track)?;
     let cup_end = solver.particles();
+    if let Some(track) = &mut cup_track {
+        track.push(solver.time(), &cup_end);
+        for (i, p) in cup_end.iter().enumerate().filter(|(_, p)| p.state < 0.0) {
+            // Les sorties ne sont connues qu'au pas de temps près : on les étale pour un filet continu.
+            let time = -p.state as f64 - cfg.dt[0] * (i as f64 * 0.618034).fract();
+            let [x, y, z] = to_mm(&cup, p.pos).map(|v| v as f32);
+            track.leave[i] = [x, y, z, time as f32];
+        }
+    }
     let cup_residual = solver.pressure_residual();
     let viscosity_iters = solver.viscosity_iters();
     drop(solver);
@@ -264,21 +275,32 @@ pub fn simulate(
     let settle_steps = (cfg.settle_time / cfg.dt[2]).ceil() as usize;
     let mold_steps = fill_steps + settle_steps;
     let mut solver = Solver::new(gpu, mold, &falling, SolverConfig { dt: cfg.dt[1], ..solver_cfg });
-    let mut film = (cfg.film_rate > 0.0).then(|| {
-        let origins = ids.iter().map(|&(i, _)| to_mm(&cup, start[i].pos).map(|v| v as f32)).collect();
-        let jet = Jet { slim, axis: cfg.target.map(|v| v as f32), speed: arrival_speed(cfg) as f32, spread: cfg.dt[0] as f32 };
-        let mut film = Film::new(mold, &falling, origins, jet, last + cfg.settle_time, cfg.film_rate);
-        film.push(0.0, &falling);
-        film
-    });
+    let mut mold_track = film_rate.map(|r| Track::new(mold, &falling, last + cfg.settle_time, r));
     let down = |_| [0.0, 0.0, -GRAVITY];
-    run(&mut solver, cfg.dt[1], fill_steps, split, &down, &mut film)?;
+    run(&mut solver, cfg.dt[1], fill_steps, split, &down, &mut mold_track)?;
     solver.set_dt(cfg.dt[2]);
-    run(&mut solver, cfg.dt[2], settle_steps, [split[1], 1.0], &down, &mut film)?;
+    run(&mut solver, cfg.dt[2], settle_steps, [split[1], 1.0], &down, &mut mold_track)?;
     let mold_end = solver.particles();
-    if let Some(film) = &mut film {
-        film.push(solver.time(), &mold_end);
-    }
+    let film = cup_track.zip(mold_track).map(|(cup_track, mut track)| {
+        track.push(solver.time(), &mold_end);
+        for (leave, &(i, _)) in track.leave.iter_mut().zip(&ids) {
+            let [x, y, z, time] = cup_track.leave[i];
+            let [x, y, z] = tilted(&cfg.container, sched.tilt(time as f64), [x as f64, y as f64, z as f64]).map(|v| v as f32);
+            *leave = [x, y, z, time];
+        }
+        Film {
+            origins: start.iter().map(|p| to_mm(&cup, p.pos).map(|v| v as f32)).collect(),
+            from: ids.iter().map(|&(i, _)| i as u32).collect(),
+            container: cfg.container,
+            tilts: cup_track.times.iter().map(|&t| sched.tilt(t as f64) as f32).collect(),
+            fall_height: cfg.fall_height as f32,
+            axis: cfg.target.map(|v| v as f32),
+            speed: arrival_speed(cfg) as f32,
+            slim,
+            cup: cup_track,
+            mold: track,
+        }
+    });
     let mold_residual = solver.pressure_residual();
     let mold_time = clock.elapsed();
 

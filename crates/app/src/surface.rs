@@ -10,8 +10,8 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Finesse par rapport à l'écran, pour des contours nets, et nombre de pixels à ne pas dépasser.
 const OVERSAMPLING: f32 = 2.0;
 const MAX_PIXELS: f32 = 6e6;
-/// Passes de lissage, de la première à la dernière : large (deux fois), puis fine.
-const ROUNDS: [usize; 3] = [0, 0, 1];
+/// Passes, de la première à la dernière : contours, lissage large (deux fois), puis fin.
+const ROUNDS: [usize; 4] = [0, 1, 1, 2];
 
 /// Position de l'œil et rayons vers les bords de l'image (pour une profondeur de 1).
 #[derive(Clone, Copy)]
@@ -20,6 +20,8 @@ pub struct Eye {
     pub right: Vec3,
     pub up: Vec3,
     pub forward: Vec3,
+    /// Distance au centre de la scène.
+    pub distance: f32,
 }
 
 #[repr(C)]
@@ -45,8 +47,8 @@ struct Targets {
 pub struct Surface {
     pub layout: wgpu::BindGroupLayout,
     depth: wgpu::RenderPipeline,
-    /// Horizontal puis vertical, large puis fin.
-    filters: [[wgpu::RenderPipeline; 2]; 2],
+    /// Contours (large, serré), puis lissages large et fin (horizontal, vertical).
+    filters: [[wgpu::RenderPipeline; 2]; 3],
     color: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     targets: Option<Targets>,
@@ -115,7 +117,7 @@ impl Surface {
         let screen = [Some(view), None, Some(&layout)];
         Self {
             depth: pipeline("ball_vertex", "ball_depth", &balls, DEPTH, true, None),
-            filters: [["wide_x", "wide_y"], ["polish_x", "polish_y"]].map(|pair| pair.map(|f| pipeline("screen_vertex", f, &screen, DEPTH, false, None))),
+            filters: [["contour_wide", "contour_fine"], ["wide_x", "wide_y"], ["polish_x", "polish_y"]].map(|pair| pair.map(|f| pipeline("screen_vertex", f, &screen, DEPTH, false, None))),
             color: pipeline("tint_vertex", "tint", &balls, COLOR, false, Some(wgpu::BlendState { color: add, alpha: add })),
             uniform: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("surface"),
@@ -179,7 +181,7 @@ impl Surface {
         // Pixels par mm à une profondeur de 1 mm.
         let focal = 0.5 * t.size[1] as f32 / eye.up.length();
         let pack = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
-        let uniform = Uniform { eye: pack(eye.position, dx), right: pack(eye.right, focal), up: pack(eye.up, 0.0), forward: pack(eye.forward, 0.0) };
+        let uniform = Uniform { eye: pack(eye.position, dx), right: pack(eye.right, focal), up: pack(eye.up, eye.distance), forward: pack(eye.forward, 0.0) };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         let mut encoder = device.create_command_encoder(&Default::default());

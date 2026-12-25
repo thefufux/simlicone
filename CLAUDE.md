@@ -39,7 +39,8 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 ## Animation de la coulée
 - `film.rs` (`sim`) : une piste par domaine (gobelet, moule), positions sur 16 bits, 5 images/s, 600 Mo au plus par piste ; non enregistré dans le projet. Une bille disparaît du gobelet à l'instant `leave.w`, où celle du moule prend le relais (`place_in_cup` et `place`, `scene.wgsl`).
 - Le filet est reconstruit en chute libre depuis le bec : la nappe s'y resserre par simple fondu, ce n'est pas un calcul.
-- `surface.rs` : surface lisse calculée à l'écran (profondeur des billes, lissage, couleurs voisines, puis `surface` dans `scene.wgsl`). La dernière passe de lissage, pixel par pixel, efface la trame des passes larges ; près d'un bord, la gaussienne se resserre au lieu d'être coupée, sinon des stries apparaissent.
+- `surface.rs` : surface lisse calculée à l'écran (profondeur des billes, contours, lissage, couleurs voisines, puis `surface` dans `scene.wgsl`). La dernière passe de lissage, pixel par pixel, efface la trame des passes larges ; près d'un bord, la gaussienne se resserre au lieu d'être coupée, sinon des stries apparaissent.
+- Contours (`vote`) : chaque pixel prend la couche désignée par ses voisins, couche par couche depuis l'œil (un seul vote pour toutes crée de fausses remontées près du filet). `JUMP` doit rester large : à 1,2 voxel, une surface vue de biais se découpe en fausses couches et se troue. `uniform_around` évite ce vote loin des bords : sans lui, 24 images/s en Fine au lieu de 60. Une goutte isolée est effacée de l'affichage, pas du calcul.
 - Un curseur egui avec `fixed_decimals` fige la lecture (il arrondit la valeur).
 
 ## Commandes

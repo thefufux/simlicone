@@ -70,7 +70,7 @@ impl Orbit {
         let forward = (center - eye).normalize();
         let right = forward.cross(Vec3::Z).normalize();
         let tan = (0.5 * fov).tan();
-        let rays = Eye { position: eye, right: right * tan * aspect, up: right.cross(forward) * tan, forward };
+        let rays = Eye { position: eye, right: right * tan * aspect, up: right.cross(forward) * tan, forward, distance: dist };
         (rh::proj::directx::perspective(fov, aspect, near, dist + radius * 2.0) * view, rays)
     }
 }

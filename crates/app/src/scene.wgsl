@@ -212,7 +212,7 @@ fn facing(n: u32, i: u32, p: vec3<f32>, size: f32) -> Ball {
 struct Screen {
     eye: vec4<f32>,     // w = taille de voxel (mm)
     right: vec4<f32>,   // rayon vers le bord droit ; w = pixels par mm à 1 mm de l'œil
-    up: vec4<f32>,
+    up: vec4<f32>,      // w = distance de l'œil au centre de la scène (mm)
     forward: vec4<f32>,
 }
 @group(2) @binding(0) var<uniform> S: Screen;
@@ -239,8 +239,87 @@ fn screen_vertex(@builtin(vertex_index) n: u32) -> ScreenVary {
 
 fn depth_at(p: vec2<i32>) -> f32 {
     let size = vec2<i32>(textureDimensions(depth_map));
-    if (any(p < vec2<i32>(0)) || any(p >= size)) { return 0.0; }
-    return textureLoad(depth_map, p, 0).r;
+    // Au-delà de l'image, la surface se prolonge.
+    return textureLoad(depth_map, clamp(p, vec2<i32>(0), size - 1), 0).r;
+}
+
+// Contours : chaque pixel prend la couche (devant, derrière ou vide) que ses voisins désignent.
+// Les bosses des billes et les gouttes isolées s'effacent, les petits trous se comblent.
+const CONTOUR = 0.9;  // écart-type du vote (voxels)
+const NEAR = 0.45;    // part des voix nécessaire à la couche de devant
+const STEP = 0.6;     // entre deux lectures (écarts-types)
+const JUMP = 3.5;     // saut de profondeur entre deux couches (voxels) ; plus petit, une surface vue de biais se découpe
+
+// Loin de tout bord : que du vide, ou une surface sans saut entre points opposés. Évite presque
+// partout le vote, bien plus long.
+fn uniform_around(p: vec2<i32>, stride: i32) -> bool {
+    let z = depth_at(p);
+    var axes = array<vec2<i32>, 4>(vec2(3, 0), vec2(0, 3), vec2(3, 3), vec2(3, -3));
+    for (var i = 0; i < 4; i++) {
+        let a = depth_at(p + stride * axes[i]); let b = depth_at(p - stride * axes[i]);
+        if (z == 0.0) {
+            if (a + b > 0.0) { return false; }
+        } else if (a == 0.0 || b == 0.0 || abs(a + b - 2.0 * z) > JUMP * S.eye.w) { return false; }
+    }
+    return true;
+}
+
+fn vote(p: vec2<i32>, sigma: f32, stride: i32) -> vec4<f32> {
+    if (uniform_around(p, stride)) { return vec4<f32>(depth_at(p), 0.0, 0.0, 0.0); }
+    let reach = JUMP * S.eye.w;
+    var z: array<f32, 49>;
+    var w: array<f32, 49>;
+    var left = 0.0; // voix restantes
+    var empty = 0.0; var closest = 0.0; var closest_w = 0.0;
+    var low = 1e9;
+    var total = 0.0;
+    for (var i = 0; i < 49; i++) {
+        let o = stride * (vec2<i32>(i % 7, i / 7) - 3);
+        let d = vec2<f32>(o) / sigma;
+        z[i] = depth_at(p + o);
+        w[i] = exp(-0.5 * dot(d, d));
+        left += w[i]; total += w[i];
+        if (z[i] == 0.0) { empty += w[i]; continue; }
+        low = min(low, z[i]);
+        if (w[i] > closest_w) { closest_w = w[i]; closest = z[i]; }
+    }
+    // Couche par couche depuis l'œil : une couche écartée ne vote plus pour les suivantes.
+    for (var layer = 0; layer < 4 && low < 1e9; layer++) {
+        // Une couche s'étend tant que les profondeurs se suivent, même en pente.
+        var high = low;
+        for (var k = 0; k < 16; k++) {
+            var next = high;
+            for (var i = 0; i < 49; i++) { if (z[i] <= high + reach) { next = max(next, z[i]); } }
+            if (next == high) { break; }
+            high = next;
+        }
+        var votes = 0.0; var best = 0.0; var chosen = 0.0; var after = 1e9;
+        for (var i = 0; i < 49; i++) {
+            if (z[i] >= low && z[i] <= high) {
+                votes += w[i];
+                if (w[i] > best) { best = w[i]; chosen = z[i]; }
+            } else if (z[i] > high) { after = min(after, z[i]); }
+        }
+        // Le voisin le plus proche de cette couche ; le pixel lui-même s'il en fait partie.
+        if (votes >= NEAR * left) { return vec4<f32>(chosen, 0.0, 0.0, 0.0); }
+        left -= votes;
+        low = after;
+    }
+    // Aucune couche ne l'emporte : pas de trou si le vide est minoritaire.
+    return vec4<f32>(select(0.0, closest, empty < 0.5 * total), 0.0, 0.0, 0.0);
+}
+// Même pas pour toute l'image, mesuré au centre de la scène : la profondeur d'un pixel saute au bord.
+fn contour_step() -> i32 { return max(1, i32(round(STEP * CONTOUR * S.eye.w * S.right.w / S.up.w))); }
+@fragment
+fn contour_wide(v: ScreenVary) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(v.clip.xy); let s = contour_step();
+    return vote(p, f32(s) / STEP, s);
+}
+// Second vote, plus serré : efface les marches laissées par l'espacement du premier.
+@fragment
+fn contour_fine(v: ScreenVary) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(v.clip.xy); let s = f32(contour_step());
+    return vote(p, s, max(1, i32(round(STEP * s))));
 }
 
 // Lissage gaussien limité au même morceau de surface : l'écart de profondeur toléré suit la
@@ -337,8 +416,13 @@ fn surface(v: ScreenVary) -> SurfacePixel {
     let at = v.uv * vec2<f32>(textureDimensions(depth_map));
     let p = vec2<i32>(at);
     let z = depth_at(p);
-    let c = textureLoad(color_map, p, 0);
-    if (z == 0.0 || c.a < 1e-4) { discard; }
+    if (z == 0.0) { discard; }
+    var c = textureLoad(color_map, p, 0);
+    // Aucune particule assez proche (repli, bord comblé) : couleur des pixels voisins.
+    if (c.a < 1e-4) {
+        for (var i = 0; i < 49; i++) { c += textureLoad(color_map, p + contour_step() * (vec2<i32>(i % 7, i / 7) - 3), 0); }
+        if (c.a < 1e-4) { discard; }
+    }
     let n = normalize(cross(slope(p, z, vec2<i32>(1, 0)), slope(p, z, vec2<i32>(0, 1))));
     // Les billes dépassent de la vraie surface : on la recule d'autant, derrière le verre.
     let world = on_ray(at, z + 0.45 * S.eye.w);

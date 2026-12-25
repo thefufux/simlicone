@@ -2,7 +2,7 @@
 
 use crate::project::Balance;
 use simlicone_geometry::Mold;
-use simlicone_sim::{Gpu, pour, surface::SurfaceMap};
+use simlicone_sim::{Gpu, film::Film, pour, surface::SurfaceMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -10,6 +10,7 @@ use std::time::Instant;
 pub struct Finished {
     pub map: SurfaceMap,
     pub balance: Balance,
+    pub film: Option<Film>,
 }
 
 pub struct Job {
@@ -43,7 +44,7 @@ impl Job {
                     spilled: r.lost as f64 * particle,
                     elapsed: started.elapsed().as_secs_f64(),
                 };
-                Ok(Finished { map, balance })
+                Ok(Finished { map, balance, film: r.film })
             });
             // Le récepteur a pu être abandonné si l'application se ferme.
             let _ = sender.send(result);

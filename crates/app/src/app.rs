@@ -8,7 +8,7 @@ use crate::scene::{Orbit, Scene, Subject};
 use eframe::egui::{self, Color32, RichText};
 use simlicone_core::{Builder, Container, Design, Edit, PourShape, Silicone};
 use simlicone_geometry::{Mesh, Mold, Up};
-use simlicone_sim::{pour::PourConfig, surface::SMOOTHING};
+use simlicone_sim::{film::Film, pour::PourConfig, surface::SMOOTHING};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -56,6 +56,9 @@ pub struct App {
     part: Option<Part>,
     mold: Option<Result<Arc<Mold>, String>>,
     job: Option<(Job, Settings, f64)>,
+    /// Remplissage enregistré par le dernier calcul ; absent d'un projet rouvert.
+    film: Option<Film>,
+    player: Player,
     outcome: Option<Outcome>,
     error: Option<String>,
     cameras: [Orbit; 2],
@@ -73,6 +76,14 @@ pub struct App {
     aspect: f32,
     notice: Option<(String, Instant)>,
     title: String,
+}
+
+/// Lecture du film du remplissage.
+#[derive(Default)]
+struct Player {
+    open: bool,
+    playing: bool,
+    time: f32,
 }
 
 #[derive(Clone, PartialEq)]
@@ -97,6 +108,8 @@ pub struct Start {
     pub pitch: Option<f32>,
     pub normal: bool,
     pub demo: Option<Tool>,
+    /// Montre le remplissage à cet instant (s) plutôt que la pièce.
+    pub film_at: Option<f32>,
 }
 
 /// Essai automatique : calcule en brouillon, enregistre une image de la fenêtre et quitte.
@@ -109,7 +122,7 @@ struct Capture {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Result<Self, String> {
-        let Start { model, capture, export, pitch, normal, demo } = start;
+        let Start { model, capture, export, pitch, normal, demo, film_at } = start;
         let rs = cc.wgpu_render_state.as_ref().ok_or("l'affichage 3D nécessite wgpu")?;
         style(&cc.egui_ctx);
         let mut app = Self {
@@ -129,6 +142,8 @@ impl App {
             part: None,
             mold: None,
             job: None,
+            film: None,
+            player: Player { open: film_at.is_some(), playing: false, time: film_at.unwrap_or(0.0) },
             outcome: None,
             error: None,
             cameras: [Orbit::new(pitch.unwrap_or(0.55)), Orbit::new(0.35)],
@@ -187,6 +202,7 @@ impl App {
         self.editor.load(p.design);
         self.place(p.name, p.mesh);
         self.outcome = p.outcome;
+        self.set_film(None);
         if let Some(o) = &self.outcome {
             self.scene.set_result(&o.map, &vec![0; o.map.origins.len()]);
         }
@@ -215,6 +231,7 @@ impl App {
     fn rebuild_mold(&mut self) {
         self.stop();
         self.outcome = None;
+        self.set_film(None);
         let Some(part) = &mut self.part else { return };
         let mesh = part.mesh.oriented(self.settings.up);
         let (lo, hi) = mesh.bounds();
@@ -245,6 +262,11 @@ impl App {
         self.show_design(Change { palette: true, contents: true });
     }
 
+    fn set_film(&mut self, film: Option<Film>) {
+        self.scene.set_film(film.as_ref());
+        self.film = film;
+    }
+
     /// Répercute les couleurs sur le contenant et sur la pièce déjà coulée.
     fn show_design(&mut self, change: Change) {
         if change.palette || change.contents {
@@ -259,6 +281,10 @@ impl App {
         let same = o.settings.container == self.settings.container && o.contents_total == self.editor.total();
         let contents = if same { self.editor.contents() } else { self.result_builder.build(&o.settings.container, o.contents_total, &self.editor.design) };
         self.scene.set_ids(&o.map.ids(contents));
+        if let Some(film) = &self.film {
+            let ids: Vec<u32> = film.origins.iter().map(|o| contents.id_at(o.map(|v| v as f64)) as u32).collect();
+            self.scene.set_film_ids(&ids);
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -279,6 +305,7 @@ impl App {
             pressure_iters: 20,
             density_rate: 20.0,
             min_stream_radius: 2.0,
+            film_rate: 5.0,
         };
         let ctx = ctx.clone();
         self.error = None;
@@ -297,6 +324,7 @@ impl App {
         match result {
             Ok(done) => {
                 self.scene.set_result(&done.map, &vec![0; done.map.origins.len()]);
+                self.set_film(done.film);
                 self.piece += 1;
                 self.outcome = Some(Outcome { map: done.map, balance: done.balance, settings, contents_total });
                 self.show_design(Change { palette: true, contents: true });
@@ -486,7 +514,12 @@ impl App {
 
     fn result_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Pièce démoulée").strong());
+            if self.film.is_some() {
+                ui.selectable_value(&mut self.player.open, false, RichText::new("Pièce démoulée").heading());
+                ui.selectable_value(&mut self.player.open, true, RichText::new("Remplissage").heading());
+            } else {
+                ui.heading(RichText::new("Pièce démoulée").strong());
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for (label, pitch) in [("Dessous", -1.35), ("Côté", 0.05), ("Dessus", 1.35)] {
                     if ui.button(label).clicked() {
@@ -510,11 +543,45 @@ impl App {
         let size = ui.available_size() - egui::vec2(0.0, 30.0);
         self.scene.set_smoothing(self.smoothing);
         self.aspect = (size.x / size.y.max(1.0)).clamp(0.3, 3.5);
+        if self.player.open && self.film.is_some() {
+            self.film_view(ui, size);
+            return;
+        }
         self.viewport(ui, size, Subject::Part);
         ui.horizontal(|ui| {
             ui.label("Lissage des veines");
             ui.add(egui::Slider::new(&mut self.smoothing, 0.3..=1.5).show_value(false))
                 .on_hover_text("Efface le grain plus fin que la maille du calcul. Sans effet sur la coulée.");
+        });
+    }
+
+    fn film_view(&mut self, ui: &mut egui::Ui, size: egui::Vec2) {
+        let Some(film) = &self.film else { return };
+        let (begin, end) = (film.start(), film.duration());
+        let p = &mut self.player;
+        if p.playing {
+            // Plafonné : une image en retard ne doit pas faire sauter la lecture.
+            p.time += ui.input(|i| i.stable_dt).min(0.1);
+            p.playing = p.time < end;
+            ui.ctx().request_repaint();
+        }
+        p.time = p.time.clamp(begin, end);
+        self.scene.show_film(film, p.time);
+        self.viewport(ui, size, Subject::Film);
+        ui.horizontal(|ui| {
+            let p = &mut self.player;
+            if ui.add_sized([70.0, 20.0], egui::Button::new(if p.playing { "Pause" } else { "Lecture" })).clicked() {
+                p.playing = !p.playing;
+                if p.time >= end {
+                    p.time = begin;
+                }
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(60.0);
+            // Pas de `fixed_decimals` : il arrondirait l'instant à chaque image et figerait la lecture.
+            let slider = egui::Slider::new(&mut p.time, begin..=end).custom_formatter(|v, _| format!("{v:.1} s"));
+            if ui.add(slider).changed() {
+                p.playing = false;
+            }
         });
     }
 

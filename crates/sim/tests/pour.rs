@@ -25,6 +25,7 @@ fn small_pour_conserves_volume() {
         pressure_iters: 20,
         density_rate: 20.0,
         min_stream_radius: 2.0,
+        film_rate: 5.0,
     };
     let out = pour::simulate(&gpu, &cfg, &mold, |_| true).unwrap();
     assert_eq!(out.total, out.left_in_container + out.lost + out.tracers.len());
@@ -32,6 +33,14 @@ fn small_pour_conserves_volume() {
     // Converge vers 26 % quand la maille diminue (2, 1,5 puis 1 mm).
     let left = out.left_in_container as f64 / out.total as f64;
     assert!((0.23..0.30).contains(&left), "reste {left}");
+
+    // Le film suit les mêmes particules, dans le même ordre, jusqu'à la position finale.
+    let film = out.film.as_ref().unwrap();
+    assert_eq!(film.origins.len(), out.tracers.len());
+    let end = film.packed(film.times.len() - 1);
+    for (p, t) in end.iter().zip(&out.tracers) {
+        assert!((film.corner[2] as f64 + p[1] as f64 * film.step as f64 - t.position[2]).abs() < 0.01);
+    }
 
     // Volume occupé dans la moitié basse, loin de la surface libre.
     let cells = (0..mold.cells.len()).filter(|&i| mold.cells[i] == Cell::Open && mold.center(i)[2] < 0.5 * h).count();

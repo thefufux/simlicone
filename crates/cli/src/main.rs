@@ -1,6 +1,6 @@
 //! Coulée d'essai sans interface : mesure le temps, le volume et dessine des coupes.
 //! Usage : simlicone-cli [--dx 2] [--dt 2.5] [--dt-gobelet 5] [--iters 20] [--pour 20] [--drain 8]
-//!         [--visc 5000] [--fall 100] [--radius 2] [--model exemple|fichier] [--out dossier]
+//!         [--visc 5000] [--fall 100] [--radius 2] [--images 0] [--model exemple|fichier] [--out dossier]
 //!         [--faces dossier] compare les faces des essais A et B à une autre finesse (dossier de --out)
 //!         simlicone-cli --disque 90x15 fichier.stl   (pièce des coulées tests, en mm)
 
@@ -55,6 +55,7 @@ fn main() -> Result<(), String> {
         pressure_iters: num("--iters", 20.0)? as usize,
         density_rate: num("--gain", 20.0)?,
         min_stream_radius: num("--radius", 2.0)?,
+        film_rate: num("--images", 0.0)?,
     };
     let gpu = Gpu::new()?;
     println!("GPU : {}", gpu.name);
@@ -67,6 +68,9 @@ fn main() -> Result<(), String> {
     ] {
         let s = time.as_secs_f64();
         println!("{name:8}: {steps} pas en {s:.1} s ({:.2} ms/pas), résidu pression {res:.1e}", s * 1e3 / steps as f64);
+    }
+    if let Some(film) = &r.film {
+        println!("film     : {} images, {:.0} Mo", film.times.len(), film.bytes() as f64 / 1e6);
     }
     println!("TOTAL    : {:.1} s", (r.cup_time + r.mold_time).as_secs_f64());
     println!("volume (ml) : versé {:.1}, resté {:.1}, débordé {:.1}, dans le moule {:.1}, cavité {:.1}",

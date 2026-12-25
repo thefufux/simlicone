@@ -4,9 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
 use glam::{Mat4, Vec3, camera::rh};
-use simlicone_core::{Container, Contents};
+use simlicone_core::{Container, Contents, GRAVITY};
 use simlicone_geometry::Mesh;
-use simlicone_sim::surface::SurfaceMap;
+use simlicone_sim::{film::Film, surface::SurfaceMap};
 use std::sync::Arc;
 
 pub const DEPTH_BITS: u8 = 32;
@@ -82,6 +82,8 @@ struct Pipelines {
     liquid: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    ball: wgpu::RenderPipeline,
+    film_layout: wgpu::BindGroupLayout,
 }
 
 struct ResultBuffers {
@@ -92,10 +94,31 @@ struct ResultBuffers {
     dim: [u32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FilmUniform {
+    corner: [f32; 4],
+    time: [f32; 4],
+    jet: [f32; 4],
+    axis: [f32; 4],
+}
+
+/// Film chargé sur le GPU : seulement les deux images qui encadrent l'instant affiché.
+struct FilmBuffers {
+    uniform: wgpu::Buffer,
+    frames: [wgpu::Buffer; 2],
+    ids: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    count: u32,
+    shown: Option<[usize; 2]>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
     Part,
     Cup,
+    /// Remplissage du moule, à l'instant donné à `show_film`.
+    Film,
 }
 
 pub struct Scene {
@@ -107,6 +130,7 @@ pub struct Scene {
     uniforms: [wgpu::Buffer; 3],
     groups: [wgpu::BindGroup; 3],
     contents: wgpu::Texture,
+    film: Option<FilmBuffers>,
     result: ResultBuffers,
     part: Option<Arc<Shape>>,
     liquid: Option<Arc<Shape>>,
@@ -154,20 +178,37 @@ impl Scene {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let film_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("film"),
+            entries: &[
+                entry(0, both, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(1, wgpu::ShaderStages::VERTEX, read),
+                entry(2, wgpu::ShaderStages::VERTEX, read),
+                entry(3, wgpu::ShaderStages::VERTEX, read),
+                entry(4, wgpu::ShaderStages::VERTEX, read),
+            ],
+        });
+        let film_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("film"),
+            bind_group_layouts: &[Some(&layout), Some(&film_layout)],
+            immediate_size: 0,
+        });
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
-        let pipeline = |fragment: &str, blend: Option<wgpu::BlendState>| {
+        let mesh = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attributes,
+        })];
+        let pipeline = |layout: &wgpu::PipelineLayout, vertex: &str, fragment: &str, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fragment),
-                layout: Some(&pl),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vertex"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
-                    })],
+                    buffers: if vertex == "vertex" { &mesh } else { &[] },
                 },
                 primitive: Default::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -193,10 +234,12 @@ impl Scene {
             })
         };
         let pipelines = Arc::new(Pipelines {
-            part: pipeline("part", None),
-            liquid: pipeline("liquid", None),
-            glass: pipeline("glass", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
+            part: pipeline(&pl, "vertex", "part", None),
+            liquid: pipeline(&pl, "vertex", "liquid", None),
+            glass: pipeline(&pl, "vertex", "glass", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
+            ball: pipeline(&film_pl, "ball_vertex", "ball", None),
             layout,
+            film_layout,
         });
         let uniform = || {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -232,6 +275,7 @@ impl Scene {
             format: rs.target_format,
             encode_srgb: !rs.target_format.is_srgb(),
             device, queue, pipelines, uniforms, groups, contents, result,
+            film: None,
             part: None, liquid: None, glass: None,
             cup: [1.0; 4],
             palette: [[0.5; 4]; MAX_COLORS],
@@ -315,6 +359,58 @@ impl Scene {
         self.queue.write_buffer(&self.result.ids, 0, bytemuck::cast_slice(ids));
     }
 
+    /// Charge ou retire le film du remplissage ; les couleurs viennent ensuite par `set_film_ids`.
+    pub fn set_film(&mut self, film: Option<&Film>) {
+        self.film = film.map(|film| {
+            let empty = vec![[0u32; 2]; film.origins.len()];
+            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("film"),
+                size: std::mem::size_of::<FilmUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let frames = [0, 1].map(|_| storage(&self.device, &self.queue, &empty));
+            let ids = storage(&self.device, &self.queue, &vec![0u32; film.origins.len()]);
+            let falls: Vec<[f32; 2]> = film.release.iter().zip(&film.jet.slim).map(|(t, s)| [*t, *s]).collect();
+            let release = storage(&self.device, &self.queue, &falls);
+            let buffers = [&uniform, &frames[0], &frames[1], &release, &ids];
+            let entries: Vec<_> = (0..).zip(buffers).map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }).collect();
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("film"),
+                layout: &self.pipelines.film_layout,
+                entries: &entries,
+            });
+            FilmBuffers { uniform, frames, ids, group, count: film.origins.len() as u32, shown: None }
+        });
+    }
+
+    pub fn set_film_ids(&mut self, ids: &[u32]) {
+        if let Some(f) = &self.film {
+            self.queue.write_buffer(&f.ids, 0, bytemuck::cast_slice(ids));
+        }
+    }
+
+    /// Prépare l'affichage du film à l'instant `t` (s).
+    pub fn show_film(&mut self, film: &Film, t: f32) {
+        let Some(f) = &mut self.film else { return };
+        let frames = film.around(t);
+        for k in 0..2 {
+            if f.shown.is_none_or(|s| s[k] != frames[k]) {
+                self.queue.write_buffer(&f.frames[k], 0, bytemuck::cast_slice(&film.packed(frames[k])));
+            }
+        }
+        f.shown = Some(frames);
+        let g = (GRAVITY * 1000.0) as f32;
+        let [x, y, z] = film.corner;
+        let uniform = FilmUniform {
+            corner: [x, y, z, film.step],
+            time: [t, film.times[frames[0]], film.times[frames[1]], 0.6 * film.dx],
+            jet: [film.top, film.jet.speed, g, film.jet.speed / g],
+            axis: [film.jet.axis[0], film.jet.axis[1], film.jet.spread, 0.0],
+        };
+        self.queue.write_buffer(&f.uniform, 0, bytemuck::bytes_of(&uniform));
+    }
+
     pub fn set_palette(&mut self, colors: impl ExactSizeIterator<Item = [u8; 3]>) {
         self.cup[2] = colors.len() as f32;
         for (slot, c) in self.palette.iter_mut().zip(colors) {
@@ -332,6 +428,8 @@ impl Scene {
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, subject: Subject, camera: &Orbit) {
         let shapes = match subject {
             Subject::Part => vec![(Material::Part, self.part.clone())],
+            // Le moule apparaît comme du verre autour des billes.
+            Subject::Film => vec![(Material::Glass, self.part.clone())],
             Subject::Cup => vec![(Material::Liquid, self.liquid.clone()), (Material::Glass, self.glass.clone())],
         };
         let shapes: Vec<_> = shapes.into_iter().filter_map(|(m, s)| Some((m, s?))).collect();
@@ -339,7 +437,8 @@ impl Scene {
         let aspect = rect.width() / rect.height().max(1.0);
         let slot = (subject == Subject::Cup) as usize;
         self.set_view(slot, frame, camera, aspect);
-        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[slot].clone(), shapes };
+        let balls = self.film.as_ref().filter(|_| subject == Subject::Film).map(|f| (f.group.clone(), f.count));
+        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[slot].clone(), shapes, balls };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, draw));
     }
 
@@ -407,7 +506,7 @@ impl Scene {
             }),
             ..Default::default()
         });
-        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[2].clone(), shapes: vec![(Material::Part, part)] };
+        let draw = Draw { pipelines: self.pipelines.clone(), group: self.groups[2].clone(), shapes: vec![(Material::Part, part)], balls: None };
         draw.record(&mut pass.forget_lifetime());
         encoder.copy_texture_to_buffer(
             flat.as_image_copy(),
@@ -505,11 +604,17 @@ struct Draw {
     pipelines: Arc<Pipelines>,
     group: wgpu::BindGroup,
     shapes: Vec<(Material, Arc<Shape>)>,
+    balls: Option<(wgpu::BindGroup, u32)>,
 }
 
 impl Draw {
     fn record(&self, pass: &mut wgpu::RenderPass<'static>) {
         pass.set_bind_group(0, &self.group, &[]);
+        if let Some((group, count)) = &self.balls {
+            pass.set_pipeline(&self.pipelines.ball);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..6, 0..*count);
+        }
         for (material, shape) in &self.shapes {
             pass.set_pipeline(match material {
                 Material::Part => &self.pipelines.part,

@@ -36,7 +36,11 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 - Les parois du moule montent de 6 voxels au-dessus du bord pour que l'excédent se nivelle.
 - `SurfaceMap::color` et `pattern` (`scene.wgsl`) font le même calcul : les modifier ensemble.
 
+## Animation du remplissage (branche `animation-coulee`, prototype)
+- `film.rs` (`sim`) : positions sur 16 bits, 5 images/s, 1 Go au plus ; non enregistré dans le projet. Rejoué par `place` (`scene.wgsl`), qui interpole entre deux images et reconstruit le filet.
+- Le gobelet n'est pas animé. Un curseur egui avec `fixed_decimals` fige la lecture (il arrondit la valeur).
+
 ## Commandes
 - `cargo test` (GPU requis)
-- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--outil batonnet] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
+- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--outil batonnet] [--animation 12] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
 - `cargo run -p simlicone-cli -- --pour 5 --drain 3 --out out/x` ; `--against out/ref` compare à une coulée de même maille et même volume. `--faces out/ref` compare les faces des essais A et B entre deux finesses.

@@ -1,6 +1,7 @@
 //! Simlicone : aperçu d'une coulée de silicone multicolore.
 //! Usage : simlicone [modèle.stl|obj|projet.simlicone] [--capture image.png [--normale] [--angle radians]
 //!                  [--outil couches|verser|pinceau|batonnet]
+//!                  [--animation secondes]   montre le remplissage à cet instant
 //!                  [--export base]]   écrit base.png, base.ply, base.obj et base.simlicone
 
 mod app;
@@ -18,12 +19,14 @@ fn main() -> eframe::Result {
     let (mut pitch, mut normal) = (None, false);
     let mut demo = None;
     let mut export = None;
+    let mut film_at = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--capture") => capture = args.next().map(Into::into),
             Some("--export") => export = args.next().map(Into::into),
             Some("--angle") => pitch = args.next().and_then(|v| v.to_str()?.parse().ok()),
+            Some("--animation") => film_at = args.next().and_then(|v| v.to_str()?.parse().ok()),
             Some("--normale") => normal = true,
             Some("--outil") => {
                 demo = args.next().and_then(|v| match v.to_str()? {
@@ -45,5 +48,5 @@ fn main() -> eframe::Result {
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()
     };
-    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo })?))))
+    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at })?))))
 }

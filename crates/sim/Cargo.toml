@@ -1,0 +1,11 @@
+[package]
+name = "simlicone-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+simlicone-core.workspace = true
+simlicone-geometry.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true

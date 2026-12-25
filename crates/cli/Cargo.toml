@@ -1,0 +1,10 @@
+[package]
+name = "simlicone-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+simlicone-core.workspace = true
+simlicone-geometry.workspace = true
+simlicone-sim.workspace = true
+image.workspace = true

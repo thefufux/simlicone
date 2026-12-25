@@ -1,0 +1,42 @@
+# Simlicone
+
+Simulation de motifs de couleur dans une coulée de silicone. Rust, Windows, GPU via `wgpu`. Interface, messages et commentaires en français.
+
+## Principe
+La couleur n'influence pas l'écoulement : on simule une fois, chaque particule garde son origine dans le contenant, et changer une couleur ne fait que relire ces origines. Ne jamais moyenner des origines (fausses couleurs aux replis) : moyenner les couleurs.
+
+## Crates
+- `core` : contenant, silicone, unités (mm, mm³). `geometry` : voxels. `sim` : solveur et coulée. `cli` : essais et mesures. `app` (paquet `simlicone`) : interface egui et rendu.
+- `sim/src/solver.wgsl` travaille en voxels et secondes ; `Particle` et `Params` doivent garder la même disposition que dans `solver.rs`.
+- `wgpu` doit rester à la version majeure exigée par `eframe`.
+
+## Couleurs
+- `Design` (`core`) = palette + couches + liste de retouches (`Edit`), rejouées dans l'ordre par `Builder`, qui garde les étapes récentes pour annuler vite. `Contents` est le volume d'indices obtenu.
+- `Editor` (`app`) ne dépend pas du rendu : ses tests rejouent de vrais gestes de souris sans GPU.
+- Le bâtonnet dérive d'une fonction de courant (volumes conservés) ; il ne simule pas le silicone.
+
+## Fiabilité (disque 90x15, sans vraie coulée à ce jour)
+- Stable selon la maille : disposition au-dessous, côté du motif, reste dans le gobelet (15,5 à 16,5 ml), disque de l'essai A mesuré à hauteur égale. Instable : motif du dessus (16 à 30 % de la face change), anneaux.
+- Un film du premier silicone versé reste collé au fond : le diamètre vu dessous dépend de la hauteur de lecture (36 mm à 0,3 mm, 25 mm à 0,1 mm). Comparer deux mailles à hauteur égale, pas sur l'image.
+- Défaut connu : il manque de la matière dans le premier quart de voxel contre le fond (densité 0,97 en bas).
+- Protocole et prédictions : `docs/coulee-test/`. Les refaire si le solveur change.
+
+## Projets et exports
+- `project.rs` (`app`) : `.simlicone` = zip (JSON + tableaux binaires). Tout champ ajouté au JSON doit garder les anciens fichiers lisibles (`serde(default)`) ou augmenter `VERSION`. `load` valide tout ce qu'il lit.
+- `export.rs` : maillage affiné puis coloré par `SurfaceMap::color`.
+- L'état « modifié » vient de la comparaison avec `Saved` : y ajouter tout nouveau réglage enregistré.
+
+## Solveur
+APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pression incrémentale (gradient conjugué). Gobelet fixe, c'est la gravité qui tourne. Le filet n'est pas simulé : `pour::stream` le reconstruit.
+- La correction de densité est indispensable : sans elle, la matière se tasse là où tombe le filet.
+- Le filet est élargi à 2 voxels de rayon : à 1, le motif se brouille ; de 2 à 3, presque rien ne change. Il garde sa vitesse de chute : son élan écrase le tas ; sans lui, une colonne monte jusqu'au plafond du domaine.
+- Pas de temps : 5 ms (gobelet), 2,5 ms (remplissage), 5 ms (nivellement). À 5 ms pendant le remplissage, le motif devient moucheté.
+- `glide` déplace les particules avec adhérence aux parois. Sans lui, elles glissent au fond et le motif dépend de la maille.
+- `Mold::from_mesh` ajuste la maille pour que le bord tombe entre deux voxels : utiliser `mold.grid.dx`, pas la valeur demandée.
+- Les parois du moule montent de 6 voxels au-dessus du bord pour que l'excédent se nivelle.
+- `SurfaceMap::color` et `pattern` (`scene.wgsl`) font le même calcul : les modifier ensemble.
+
+## Commandes
+- `cargo test` (GPU requis)
+- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--outil batonnet] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
+- `cargo run -p simlicone-cli -- --pour 5 --drain 3 --out out/x` ; `--against out/ref` compare à une coulée de même maille et même volume. `--faces out/ref` compare les faces des essais A et B entre deux finesses.

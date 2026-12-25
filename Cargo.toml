@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+simlicone-core = { path = "crates/core" }
+simlicone-geometry = { path = "crates/geometry" }
+simlicone-sim = { path = "crates/sim" }
+# Même version majeure que celle exigée par eframe 0.38.
+wgpu = "30.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+eframe = "0.38"
+rfd = "0.18"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+stl_io = "0.11"
+tobj = "4.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Les tests et le prototype manipulent beaucoup de voxels : inutilisable sans optimisation.
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

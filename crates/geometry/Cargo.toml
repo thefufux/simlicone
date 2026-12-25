@@ -1,0 +1,10 @@
+[package]
+name = "simlicone-geometry"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+simlicone-core.workspace = true
+stl_io.workspace = true
+tobj.workspace = true
+serde.workspace = true

@@ -1,0 +1,49 @@
+//! Simlicone : aperçu d'une coulée de silicone multicolore.
+//! Usage : simlicone [modèle.stl|obj|projet.simlicone] [--capture image.png [--normale] [--angle radians]
+//!                  [--outil couches|verser|pinceau|batonnet]
+//!                  [--export base]]   écrit base.png, base.ply, base.obj et base.simlicone
+
+mod app;
+mod editor;
+mod export;
+mod job;
+mod project;
+mod scene;
+
+use eframe::{egui, egui_wgpu};
+
+fn main() -> eframe::Result {
+    let mut model = None;
+    let mut capture = None;
+    let (mut pitch, mut normal) = (None, false);
+    let mut demo = None;
+    let mut export = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--capture") => capture = args.next().map(Into::into),
+            Some("--export") => export = args.next().map(Into::into),
+            Some("--angle") => pitch = args.next().and_then(|v| v.to_str()?.parse().ok()),
+            Some("--normale") => normal = true,
+            Some("--outil") => {
+                demo = args.next().and_then(|v| match v.to_str()? {
+                    "couches" => Some(editor::Tool::Layers),
+                    "verser" => Some(editor::Tool::Pour),
+                    "pinceau" => Some(editor::Tool::Brush),
+                    "batonnet" => Some(editor::Tool::Stir),
+                    _ => None,
+                })
+            }
+            _ => model = Some(a.into()),
+        }
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("Simlicone").with_inner_size([1420.0, 920.0]).with_min_inner_size([980.0, 620.0]),
+        renderer: eframe::Renderer::Wgpu,
+        depth_buffer: scene::DEPTH_BITS,
+        multisampling: scene::SAMPLES,
+        wgpu_options: egui_wgpu::WgpuConfiguration::default(),
+        ..Default::default()
+    };
+    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo })?))))
+}

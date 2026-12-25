@@ -38,20 +38,24 @@ pub struct Settings {
     pub quality: Quality,
 }
 
+fn within(ranges: &[(f64, f64, f64)]) -> bool {
+    ranges.iter().all(|(v, lo, hi)| (lo..=hi).contains(&v))
+}
+
+pub fn container_ok(c: &Container) -> bool {
+    within(&[(c.top_diameter, 10.0, 600.0), (c.bottom_diameter, 10.0, 600.0), (c.height, 10.0, 600.0)])
+}
+
+pub fn silicone_ok(s: &Silicone) -> bool {
+    within(&[(s.viscosity_cps, 500.0, 200_000.0), (s.density_g_cm3, 0.8, 2.0)])
+}
+
 impl Settings {
     fn validate(&self) -> Result<(), String> {
-        let c = &self.container;
-        let ranges = [
-            (c.top_diameter, 10.0, 600.0),
-            (c.bottom_diameter, 10.0, 600.0),
-            (c.height, 10.0, 600.0),
-            (self.silicone.viscosity_cps, 500.0, 200_000.0),
-            (self.silicone.density_g_cm3, 0.8, 2.0),
-            (self.margin, 0.0, 100.0),
-            (self.pour_time, 2.0, 90.0),
-            (self.fall_height, 5.0, 600.0),
-        ];
-        let ok = ranges.iter().all(|(v, lo, hi)| (lo..=hi).contains(&v)) && self.target.is_none_or(|t| t.iter().all(|v| v.is_finite()));
+        let ok = container_ok(&self.container)
+            && silicone_ok(&self.silicone)
+            && within(&[(self.margin, 0.0, 100.0), (self.pour_time, 2.0, 90.0), (self.fall_height, 5.0, 600.0)])
+            && self.target.is_none_or(|t| t.iter().all(|v| v.is_finite()));
         if ok { Ok(()) } else { Err("réglages hors limites".into()) }
     }
 }

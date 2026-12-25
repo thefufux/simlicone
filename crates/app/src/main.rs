@@ -8,6 +8,7 @@ mod app;
 mod editor;
 mod export;
 mod job;
+mod presets;
 mod project;
 mod scene;
 mod surface;

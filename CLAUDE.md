@@ -26,6 +26,11 @@ La couleur n'influence pas l'écoulement : on simule une fois, chaque particule 
 - `export.rs` : maillage affiné puis coloré par `SurfaceMap::color`.
 - L'état « modifié » vient de la comparaison avec `Saved` : y ajouter tout nouveau réglage enregistré.
 
+## Préréglages
+- `presets.rs` (`app`) : contenants et silicones fournis (constantes) et personnels (`%APPDATA%\Simlicone\prereglages.json`, commun aux projets). Le projet ne garde que les valeurs : le nom affiché est retrouvé en les comparant.
+- Un fichier illisible est signalé et jamais remplacé. Les limites viennent de `container_ok` et `silicone_ok` (`project.rs`).
+- Les silicones fournis reprennent les fiches techniques du fabricant : ne pas en ajouter de mémoire.
+
 ## Solveur
 APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pression incrémentale (gradient conjugué). Gobelet fixe, c'est la gravité qui tourne. Le filet n'est pas simulé : `pour::stream` le reconstruit.
 - La correction de densité est indispensable : sans elle, la matière se tasse là où tombe le filet.

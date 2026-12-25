@@ -2,6 +2,7 @@
 
 use crate::export;
 use crate::job::Job;
+use crate::presets::{self, Presets};
 use crate::project::{self, Outcome, Project, Quality, Settings};
 use crate::editor::{Change, Editor, Tool};
 use crate::scene::{Orbit, Scene, Subject};
@@ -50,6 +51,7 @@ struct Part {
 pub struct App {
     scene: Scene,
     settings: Settings,
+    presets: Presets,
     editor: Editor,
     /// Contenu vu avec le contenant du dernier calcul, quand il a changé depuis.
     result_builder: Builder,
@@ -139,6 +141,7 @@ impl App {
                 target: None,
                 quality: if capture.is_some() && !normal { Quality::Draft } else { Quality::Normal },
             },
+            presets: Presets::new(presets::default_path()),
             editor: Editor::new(Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 }, 1000.0),
             result_builder: Builder::default(),
             part: None,
@@ -406,18 +409,19 @@ impl App {
         .response
         .on_hover_text("Sens de coulée : cette face devient l'ouverture du moule.");
 
-        section(ui, "Contenant");
+        self.presets.container(ui, &mut s.container);
         grid(ui, "contenant", |ui| {
             field(ui, "Diamètre", &mut s.container.top_diameter, 10.0..=600.0, " mm");
             field(ui, "Diamètre du fond", &mut s.container.bottom_diameter, 10.0..=600.0, " mm");
             field(ui, "Hauteur", &mut s.container.height, 10.0..=600.0, " mm");
         });
-        section(ui, "Silicone");
+        self.presets.silicone(ui, &mut s.silicone);
         grid(ui, "silicone", |ui| {
             field(ui, "Viscosité", &mut s.silicone.viscosity_cps, 500.0..=200_000.0, " cps");
             field(ui, "Densité", &mut s.silicone.density_g_cm3, 0.8..=2.0, " g/cm³");
             field(ui, "Marge de perte", &mut s.margin, 0.0..=100.0, " %");
         });
+        self.presets.error_ui(ui);
         section(ui, "Versement");
         grid(ui, "versement", |ui| {
             field(ui, "Durée", &mut s.pour_time, 2.0..=90.0, " s");
@@ -903,9 +907,13 @@ pub fn muted(text: String) -> RichText {
     RichText::new(text).color(MUTED)
 }
 
+pub fn title(text: &str) -> RichText {
+    RichText::new(text).strong().size(15.0)
+}
+
 pub fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(12.0);
-    ui.label(RichText::new(title).strong().size(15.0));
+    ui.label(self::title(title));
     ui.add_space(2.0);
 }
 

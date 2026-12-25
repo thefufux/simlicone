@@ -34,6 +34,7 @@ cargo run --release -p simlicone
 
 1. Ouvrir un modèle STL ou OBJ (ou le glisser dans la fenêtre) et vérifier la face en haut.
 2. Régler le contenant, le silicone et le versement, puis lancer le calcul (environ 1 min en finesse normale).
+   Des préréglages remplissent le contenant et le silicone. « Enregistrer… » garde tes propres valeurs, pour tous tes projets. Les dimensions fournies sont indicatives : mesure ton contenant.
 3. Composer les couleurs du contenant. La pièce se met à jour en direct, sans nouveau calcul :
    - **Couches** : couleur, proportion et ordre.
    - **Verser** : déposer un volume précis à un endroit, en colonne ou en tache.

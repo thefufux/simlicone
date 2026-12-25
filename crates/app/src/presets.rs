@@ -188,26 +188,30 @@ impl Presets {
         self.ui(ui, value);
     }
 
-    /// Titre de la section, bouton d'enregistrement et liste.
+    /// Titre de la section, boutons et liste.
     fn ui<T: Kind>(&mut self, ui: &mut egui::Ui, value: &mut T) {
         let own: Vec<(String, T)> = T::own(&mut self.own).iter().map(|n| (n.name.clone(), n.value)).collect();
-        let mine = own.iter().find(|(_, v)| v.same(value)).map(|(n, _)| n.clone());
+        // À valeurs égales, le dernier choisi ou enregistré l'emporte.
+        let mine = own.iter().filter(|(_, v)| v.same(value)).max_by_key(|(n, _)| *n == self.last).map(|(n, _)| n.clone());
         let builtin = T::BUILTIN.iter().find(|(_, v)| v.same(value)).map(|(n, _)| n.to_string());
         let naming = self.naming.as_ref().is_some_and(|n| n.title == T::TITLE);
+        let mut add = false;
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.set_min_height(22.0);
             ui.label(title(T::TITLE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Rien pendant la saisie : « Supprimer » glisserait sous le curseur, à la merci d'un double-clic.
+                if naming {
+                    return;
+                }
+                add = ui.small_button("Ajouter…").on_hover_text("Crée ton propre préréglage, disponible dans tous tes projets.").clicked();
                 if let Some(name) = &mine {
                     let hint = format!("Retire « {name} » de tes préréglages. Les valeurs restent en place.");
                     if ui.small_button("Supprimer").on_hover_text(hint).clicked() {
                         self.last.clone_from(name);
                         self.update(|own| T::own(own).retain(|n| n.name != *name));
                     }
-                } else if builtin.is_none() && !naming && ui.small_button("Enregistrer…").on_hover_text("Garde ces valeurs comme préréglage, pour tous tes projets.").clicked() {
-                    let known = own.iter().any(|(n, _)| *n == self.last);
-                    self.naming = Some(Naming { title: T::TITLE, name: if known { self.last.clone() } else { String::new() }, focused: false });
                 }
             });
         });
@@ -234,7 +238,14 @@ impl Presets {
             for (name, v) in T::BUILTIN {
                 entry(ui, name, v);
             }
+            ui.separator();
+            add |= ui.button("Ajouter un préréglage…").clicked();
         });
+        if add && !naming {
+            // Le nom du préréglage qu'on vient de modifier est proposé, pour le remplacer.
+            let edited = mine.is_none() && own.iter().any(|(n, _)| *n == self.last);
+            self.naming = Some(Naming { title: T::TITLE, name: if edited { self.last.clone() } else { String::new() }, focused: false });
+        }
         if naming {
             self.naming_ui(ui, value, &own);
         }
@@ -242,19 +253,24 @@ impl Presets {
 
     fn naming_ui<T: Kind>(&mut self, ui: &mut egui::Ui, value: &T, own: &[(String, T)]) {
         let Some(n) = &mut self.naming else { return };
+        ui.label(muted("Nomme-le et règle ses valeurs ci-dessous.".into()));
         let edit = ui.add(egui::TextEdit::singleline(&mut n.name).hint_text("Nom du préréglage").char_limit(MAX_NAME).desired_width(f32::INFINITY));
         if !n.focused {
             edit.request_focus();
             n.focused = true;
         }
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // Échap dans un champ de valeur n'annule que ce champ.
+        let mut cancel = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
         let name = n.name.trim().to_string();
         let equal = |other: &str| other.to_lowercase() == name.to_lowercase();
         let taken = T::BUILTIN.iter().any(|(b, _)| equal(b));
         let replaces = own.iter().any(|(o, _)| equal(o));
         let ready = !name.is_empty() && !taken;
         let mut confirm = enter && ready;
+        if enter && !ready {
+            edit.request_focus();
+        }
         ui.horizontal(|ui| {
             confirm |= ui.add_enabled(ready, egui::Button::new(if replaces { "Remplacer" } else { "Ajouter" })).clicked();
             cancel |= ui.button("Annuler").clicked();
@@ -357,8 +373,19 @@ mod tests {
             self.texts.iter().any(|(t, _)| t == text)
         }
 
+        /// Le dernier texte affiché : une liste ouverte passe devant le reste.
         fn click(&mut self, text: &str) {
             let pos = self.texts.iter().rev().find(|(t, _)| t == text).unwrap_or_else(|| panic!("« {text} » absent de {:?}", self.texts)).1;
+            self.click_at(pos);
+        }
+
+        /// Bouton « Ajouter… » du contenant, au-dessus de celui du silicone.
+        fn add_container(&mut self) {
+            let pos = self.texts.iter().find(|(t, _)| t == "Ajouter…").unwrap().1;
+            self.click_at(pos);
+        }
+
+        fn click_at(&mut self, pos: Pos2) {
             let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             self.frame(vec![Event::PointerMoved(pos)]);
             self.frame(vec![button(true)]);
@@ -396,7 +423,7 @@ mod tests {
     fn choosing_a_builtin_sets_only_its_section() {
         let mut b = Bench::new("choix");
         let cup = b.container;
-        assert!(b.shows("Gobelet 40 cl") && !b.shows("Enregistrer…"));
+        assert!(b.shows("Gobelet 40 cl"));
         b.click("Silicone fluide");
         b.click("Dragon Skin 30");
         assert_eq!((b.silicone, b.container), (silicone(20_000.0, 1.08), cup));
@@ -409,7 +436,7 @@ mod tests {
         b.container.height = 123.5;
         b.settle();
         assert!(b.shows("Personnalisé"));
-        b.click("Enregistrer…");
+        b.add_container();
         b.write("Mon verre");
         b.key(Key::Enter);
         assert!(b.shows("Mon verre") && !b.shows("Annuler"));
@@ -420,10 +447,17 @@ mod tests {
         // Le nom du préréglage modifié est proposé, pour le remplacer.
         b.container.height = 130.0;
         b.settle();
-        b.click("Enregistrer…");
+        b.add_container();
         b.click("Remplacer");
         assert_eq!((b.presets.own.containers.len(), b.presets.own.containers[0].value.height), (1, 130.0));
         assert_eq!(b.presets.own.silicones.len(), 1);
+
+        // Un double-clic sur « Ajouter… » ne supprime rien.
+        let pos = b.texts.iter().find(|(t, _)| t == "Ajouter…").unwrap().1;
+        b.click_at(pos);
+        b.click_at(pos);
+        assert_eq!(b.presets.own.containers.len(), 1);
+        b.click("Annuler");
 
         b.click("Mon verre");
         b.click("Pot 1 L");
@@ -436,11 +470,28 @@ mod tests {
     }
 
     #[test]
+    fn values_can_be_set_after_naming() {
+        let mut b = Bench::new("ajout");
+        b.click("Gobelet 40 cl");
+        b.click("Ajouter un préréglage…");
+        b.write("Copie");
+        b.container.height = 111.0;
+        b.settle();
+        b.click("Ajouter");
+        assert!(b.shows("Copie") && b.presets.own.containers[0].value.height == 111.0);
+        // Un second nom pour les mêmes valeurs s'affiche sous ce nom.
+        b.add_container();
+        b.write("Autre nom");
+        b.key(Key::Enter);
+        assert!(b.shows("Autre nom") && !b.shows("Copie") && b.presets.own.containers.len() == 2);
+    }
+
+    #[test]
     fn builtin_names_are_refused_and_escape_cancels() {
         let mut b = Bench::new("noms");
         b.silicone.viscosity_cps = 5100.0;
         b.settle();
-        b.click("Enregistrer…");
+        b.click("Ajouter…");
         b.write("mold star 15");
         b.key(Key::Enter);
         assert!(b.shows("Ce nom est celui d'un préréglage fourni.") && b.presets.own.silicones.is_empty());

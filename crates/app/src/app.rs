@@ -3,11 +3,11 @@
 use crate::export;
 use crate::job::Job;
 use crate::presets::{self, Presets};
-use crate::project::{self, Outcome, Project, Quality, Settings};
+use crate::project::{self, HOLE, pour_times, Outcome, Project, Quality, Settings};
 use crate::editor::{Change, Editor, Tool};
 use crate::scene::{Orbit, Scene, Subject};
 use eframe::egui::{self, Color32, RichText};
-use simlicone_core::{Builder, Container, Design, Edit, PourShape, Silicone};
+use simlicone_core::{Builder, Container, Design, Edit, Method, PourShape, Silicone};
 use simlicone_geometry::{Mesh, Mold, Up};
 use simlicone_sim::{film::Film, pour::PourConfig, surface::SMOOTHING};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,7 @@ pub struct Start {
     /// Montre la coulée à cet instant (s) plutôt que la pièce.
     pub film_at: Option<f32>,
     pub film_cup: bool,
+    pub method: Option<Method>,
 }
 
 /// Essai automatique : calcule en brouillon, enregistre une image de la fenêtre et quitte.
@@ -126,7 +127,7 @@ struct Capture {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Result<Self, String> {
-        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup } = start;
+        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method } = start;
         let rs = cc.wgpu_render_state.as_ref().ok_or("l'affichage 3D nécessite wgpu")?;
         style(&cc.egui_ctx);
         let mut app = Self {
@@ -135,6 +136,8 @@ impl App {
                 up: Up::ZPlus,
                 container: Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 },
                 silicone: Silicone { viscosity_cps: 5000.0, density_g_cm3: 1.1 },
+                method: Method::Tilt,
+                hole: 15.0,
                 margin: 15.0,
                 pour_time: 20.0,
                 fall_height: 100.0,
@@ -166,6 +169,10 @@ impl App {
         app.saved = Some(app.state());
         if let Some(path) = model {
             app.open(&path);
+        }
+        if let Some(method) = method {
+            app.settings.set_method(method);
+            app.refresh_cup();
         }
         if let Some(tool) = demo {
             app.editor.tool = tool;
@@ -298,6 +305,8 @@ impl App {
         let (Some(mold), Some(volume)) = (self.mold().cloned(), self.needed()) else { return };
         let s = &self.settings;
         let cfg = PourConfig {
+            method: s.method,
+            hole: s.hole,
             container: s.container,
             silicone: s.silicone,
             volume,
@@ -363,8 +372,18 @@ impl App {
         if mold.trapped > 0.002 {
             out.push((false, format!("Air piégé probable sur {:.0} % de la pièce : essaie un autre sens de coulée.", (mold.trapped * 100.0).max(1.0))));
         }
+        let s = &self.settings;
+        if s.method == Method::Hole {
+            if s.hole > 0.9 * s.container.bottom_diameter {
+                out.push((true, "Le trou est trop large pour le fond du contenant.".into()));
+            } else if s.hole < 4.0 * mold.grid.dx {
+                out.push((false, "Trou étroit pour cette finesse : débit approximatif.".into()));
+            }
+        }
         let clearance = self.settings.target.map_or(mold.opening_radius, |t| mold.clearance(t));
-        if clearance < 3.0 * mold.grid.dx {
+        if s.method == Method::Flip && clearance < 0.5 * s.container.top_diameter {
+            out.push((false, "Contenant plus large que l'ouverture : du silicone tombera à côté.".into()));
+        } else if clearance < 3.0 * mold.grid.dx {
             let text = if self.settings.target.is_some() && mold.opening_radius >= 3.0 * mold.grid.dx {
                 "Le point de versement est trop près du bord : du silicone tombera à côté."
             } else {
@@ -423,9 +442,27 @@ impl App {
         });
         self.presets.error_ui(ui);
         section(ui, "Versement");
+        let mut method = s.method;
+        ui.horizontal(|ui| {
+            for m in [Method::Tilt, Method::Flip, Method::Hole] {
+                let (label, hint) = method_label(m);
+                ui.selectable_value(&mut method, m, label).on_hover_text(hint);
+            }
+        });
+        if method != s.method {
+            s.set_method(method);
+        }
         grid(ui, "versement", |ui| {
-            field(ui, "Durée", &mut s.pour_time, 2.0..=90.0, " s");
-            field(ui, "Hauteur de chute", &mut s.fall_height, 5.0..=600.0, " mm");
+            let (time, height) = match method {
+                Method::Tilt => ("Durée", "Hauteur de chute"),
+                Method::Flip => ("Durée du geste", "Hauteur de chute"),
+                Method::Hole => ("Écoulement", "Hauteur de chute"),
+            };
+            field(ui, time, &mut s.pour_time, pour_times(method), " s");
+            if method == Method::Hole {
+                field(ui, "Diamètre du trou", &mut s.hole, HOLE.0..=HOLE.1, " mm");
+            }
+            field(ui, height, &mut s.fall_height, 5.0..=600.0, " mm");
         });
         let auto = self.mold.as_ref().and_then(|m| m.as_ref().ok()).map_or([0.0; 2], |m| m.target);
         let mut custom = s.target.is_some();
@@ -480,7 +517,13 @@ impl App {
             return;
         }
         if let Some(o) = self.outcome.as_ref().filter(|o| o.balance.fill < 0.98) {
-            let advice = if o.balance.spilled > 0.05 * o.contents_total { "trop de silicone tombe à côté" } else { "augmente la marge de perte" };
+            let advice = if o.balance.spilled > 0.05 * o.contents_total {
+                "trop de silicone tombe à côté"
+            } else if o.settings.method == Method::Hole {
+                "augmente le temps d'écoulement, le trou ou la marge"
+            } else {
+                "augmente la marge de perte"
+            };
             ui.label(RichText::new(format!("Moule incomplet : {advice}.")).color(WARN));
         }
         let ready = self.needed().is_some() && !issues.iter().any(|i| i.0);
@@ -507,6 +550,7 @@ impl App {
         let height = if self.editor.tool == Tool::Layers { 300.0 } else { 180.0 };
         self.viewport(ui, egui::vec2(ui.available_width(), height), Subject::Cup);
         let silicone = self.settings.silicone;
+        self.editor.show_lip = self.settings.method != Method::Hole;
         let change = egui::ScrollArea::vertical().show(ui, |ui| self.editor.ui(ui, &silicone)).inner;
         self.show_design(change);
     }
@@ -890,6 +934,15 @@ fn best_up(mesh: &Mesh) -> Up {
     }
     // À égalité, `max_by` garde le dernier : on inverse pour préférer Z+.
     Up::ALL.into_iter().rev().max_by(|&a, &b| opening(a).total_cmp(&opening(b))).unwrap()
+}
+
+/// Nom et explication de chaque mode.
+fn method_label(m: Method) -> (&'static str, &'static str) {
+    match m {
+        Method::Tilt => ("Incliné", "On verse par le bord, en inclinant le gobelet peu à peu, puis il s'égoutte 8 s."),
+        Method::Flip => ("Retourné", "On renverse le gobelet d'un coup au-dessus du moule, puis il s'égoutte 8 s."),
+        Method::Hole => ("Trou au fond", "Le gobelet reste droit : le silicone coule par un trou au centre du fond, puis on retire le gobelet."),
+    }
 }
 
 fn up_label(up: Up) -> &'static str {

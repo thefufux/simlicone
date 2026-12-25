@@ -122,7 +122,7 @@ mod tests {
             map: SurfaceMap::new(&mold.grid, &tracers),
             balance: Balance { fill: 1.0, left: 0.0, excess: 0.0, spilled: 0.0, elapsed: 0.0 },
             settings: Settings {
-                up, container, silicone: Silicone { viscosity_cps: 5000.0, density_g_cm3: 1.0 },
+                up, container, silicone: Silicone { viscosity_cps: 5000.0, density_g_cm3: 1.0 }, method: Default::default(), hole: 15.0,
                 margin: 0.0, pour_time: 20.0, fall_height: 100.0, target: None, quality: Quality::Draft,
             },
             contents_total: total,

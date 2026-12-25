@@ -7,7 +7,7 @@ use eframe::egui_wgpu::{self, wgpu};
 use glam::{Mat4, Vec3, camera::rh};
 use simlicone_core::{Container, Contents, GRAVITY};
 use simlicone_geometry::Mesh;
-use simlicone_sim::{film::{Film, Track, tilted}, surface::SurfaceMap};
+use simlicone_sim::{film::{Film, Track, lift, tilted}, surface::SurfaceMap};
 use std::sync::Arc;
 
 pub const DEPTH_BITS: u8 = 32;
@@ -347,7 +347,7 @@ impl Scene {
             [c.radius_at(level), level],
             [0.0, level],
         ]));
-        self.glass = self.shape(lathe(&glass_profile(c)));
+        self.glass = self.shape(lathe(&glass_profile(c, 0.0)));
     }
 
     pub fn set_contents(&mut self, contents: &Contents) {
@@ -378,7 +378,7 @@ impl Scene {
         self.queue.write_buffer(&self.result.ids, 0, bytemuck::cast_slice(ids));
     }
 
-    fn track(&self, track: &Track, leave: &[[f32; 4]], slim: &[f32]) -> TrackBuffers {
+    fn track(&self, track: &Track, leave: &[[f32; 4]], slim: &[[f32; 2]]) -> TrackBuffers {
         let count = leave.len();
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("film"),
@@ -407,12 +407,12 @@ impl Scene {
         self.film = film.map(|(film, rim)| {
             let pivot = Vec3::new(film.axis[0], film.axis[1], rim as f32 + film.fall_height);
             let leave: Vec<[f32; 4]> = film.mold.leave.iter().map(|l| [l[0] + pivot.x, l[1] + pivot.y, l[2] + pivot.z, l[3]]).collect();
-            let tracks = [self.track(&film.cup, &film.cup.leave, &[0.0]), self.track(&film.mold, &leave, &film.slim)];
+            let tracks = [self.track(&film.cup, &film.cup.leave, &[[0.0; 2]]), self.track(&film.mold, &leave, &film.slim)];
             // Cadrage fixe, valable pour tout le geste.
-            let outline = lathe(&glass_profile(&film.container));
+            let outline = lathe(&glass_profile(&film.container, film.hole));
             let mut points: Vec<Vec3> = Vec::new();
             for tilt in film.tilts.iter().step_by(5).chain(film.tilts.last()) {
-                points.extend(outline.iter().step_by(7).map(|v| pivot + lean(&film.container, *tilt, v.pos)));
+                points.extend(outline.iter().step_by(7).map(|v| pivot + lean(film, *tilt, v.pos)));
             }
             let (center, radius) = self.part.as_ref().map_or((Vec3::ZERO, 1.0), |p| (p.center, p.radius));
             let (lo, hi) = points.iter().fold((center - radius, center + radius), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
@@ -436,10 +436,10 @@ impl Scene {
         let tilt = film.tilt(t).filter(|_| whole);
         let Some(pivot) = self.film.as_ref().map(|f| f.pivot) else { return };
         let glass = tilt.and_then(|tilt| {
-            let mut mesh = lathe(&glass_profile(&film.container));
+            let mut mesh = lathe(&glass_profile(&film.container, film.hole));
             for v in &mut mesh {
-                let tip = lean(&film.container, tilt, [v.pos[0] + v.normal[0], v.pos[1] + v.normal[1], v.pos[2] + v.normal[2]]);
-                let base = lean(&film.container, tilt, v.pos);
+                let tip = lean(film, tilt, [v.pos[0] + v.normal[0], v.pos[1] + v.normal[1], v.pos[2] + v.normal[2]]);
+                let base = lean(film, tilt, v.pos);
                 (v.pos, v.normal) = ((pivot + base).into(), (tip - base).into());
             }
             self.shape(mesh)
@@ -447,7 +447,8 @@ impl Scene {
         let f = self.film.as_mut().unwrap();
         (f.glass, f.whole) = (glass, whole);
         let (s, c) = tilt.unwrap_or(0.0).sin_cos();
-        let [lx, lz] = simlicone_sim::film::lip(&film.container).map(|v| v as f32);
+        let raised = lift(&film.container, film.method, tilt.unwrap_or(0.0) as f64) as f32;
+        let [lx, lz] = film.pivot.map(|v| v as f32);
         for (k, (buffers, track)) in f.tracks.iter_mut().zip([&film.cup, &film.mold]).enumerate() {
             let frames = track.around(t);
             for (n, &frame) in frames.iter().enumerate() {
@@ -461,7 +462,7 @@ impl Scene {
                 corner: [x, y, z, track.step],
                 time: [t, track.times[frames[0]], track.times[frames[1]], 0.8 * track.dx],
                 jet: [film.axis[0], film.axis[1], film.speed, (0.5 * film.fall_height).clamp(1.0, 30.0)],
-                pivot: [pivot.x, pivot.y, pivot.z, (GRAVITY * 1000.0) as f32],
+                pivot: [pivot.x, pivot.y, pivot.z + if k == 0 { raised } else { 0.0 }, (GRAVITY * 1000.0) as f32],
                 tilt: if k == 0 { [c, s, lx, lz] } else { [0.0; 4] },
             };
             self.queue.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -637,19 +638,21 @@ fn groups(
     })
 }
 
-fn glass_profile(c: &Container) -> [[f64; 2]; 4] {
+/// `hole` : diamètre du trou au fond, ou 0.
+fn glass_profile(c: &Container, hole: f64) -> [[f64; 2]; 4] {
     let wall = 1.0;
     [
-        [0.0, -wall],
+        [0.5 * hole, -wall],
         [c.radius_at(0.0) + wall, -wall],
         [c.radius_at(c.height) + wall, c.height],
         [c.radius_at(c.height), c.height],
     ]
 }
 
-/// Point du gobelet incliné, par rapport à son bec.
-fn lean(c: &Container, tilt: f32, p: [f32; 3]) -> Vec3 {
-    Vec3::from(tilted(c, tilt as f64, p.map(|v| v as f64)).map(|v| v as f32))
+/// Point du gobelet incliné, par rapport à la position de repos de son pivot.
+fn lean(film: &Film, tilt: f32, p: [f32; 3]) -> Vec3 {
+    let raised = lift(&film.container, film.method, tilt as f64) as f32;
+    Vec3::from(tilted(film.pivot, tilt as f64, p.map(|v| v as f64)).map(|v| v as f32)) + Vec3::new(0.0, 0.0, raised)
 }
 
 /// Surface de révolution autour de z, profil (rayon, hauteur) à arêtes vives.

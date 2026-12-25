@@ -1,10 +1,11 @@
 //! Coulée d'essai sans interface : mesure le temps, le volume et dessine des coupes.
 //! Usage : simlicone-cli [--dx 2] [--dt 2.5] [--dt-gobelet 5] [--iters 20] [--pour 20] [--drain 8]
 //!         [--visc 5000] [--fall 100] [--radius 2] [--images 0] [--model exemple|fichier] [--out dossier]
+//!         [--mode incline|retourne|trou] [--trou 15]
 //!         [--faces dossier] compare les faces des essais A et B à une autre finesse (dossier de --out)
 //!         simlicone-cli --disque 90x15 fichier.stl   (pièce des coulées tests, en mm)
 
-use simlicone_core::{Container, Silicone};
+use simlicone_core::{Container, Method, Silicone, left_above_hole};
 use simlicone_geometry::{Cell, Mesh, Mold, Up, VoxelGrid, voxelize_open_mold};
 use simlicone_sim::{Gpu, PER_CELL, pour, surface::SurfaceMap};
 use std::path::PathBuf;
@@ -40,11 +41,19 @@ fn main() -> Result<(), String> {
     let dx = mold.dx; // ajustée à la hauteur de la pièce
     let cavity = pour::cavity_volume(&mold, height);
     let container = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
-    let cfg = pour::PourConfig {
+    let method = match text("--mode").map(String::as_str) {
+        None | Some("incline") => Method::Tilt,
+        Some("retourne") => Method::Flip,
+        Some("trou") => Method::Hole,
+        Some(other) => return Err(format!("mode inconnu : {other} (incline, retourne ou trou)")),
+    };
+        let cfg = pour::PourConfig {
+        method,
+        hole: num("--trou", 15.0)?,
         container,
         silicone: Silicone { viscosity_cps: num("--visc", 5000.0)?, density_g_cm3: 1.1 },
         volume: cavity * num("--margin", 1.15)?,
-        pour_time: num("--pour", 20.0)?,
+        pour_time: num("--pour", if method == Method::Flip { 1.0 } else { 20.0 })?,
         drain_time: num("--drain", 8.0)?,
         final_tilt: 135.0,
         fall_height: num("--fall", 100.0)?,
@@ -76,6 +85,9 @@ fn main() -> Result<(), String> {
     println!("volume (ml) : versé {:.1}, resté {:.1}, débordé {:.1}, dans le moule {:.1}, cavité {:.1}",
         ml(r.total), ml(r.left_in_container), ml(r.lost), ml(r.tracers.len()), cavity / 1000.0);
 
+    if method == Method::Hole {
+        println!("loi de Sampson : resterait {:.1} ml", left_above_hole(&container, &cfg.silicone, cfg.volume, cfg.hole, cfg.pour_time) / 1e3);
+    }
     let peak = r.tracers.iter().map(|t| t.position[2]).fold(f64::MIN, f64::max);
     println!("point le plus haut : {:.1} mm au-dessus du bord", peak - height);
     let mut count = vec![0usize; mold.cells.len()];

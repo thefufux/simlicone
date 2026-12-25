@@ -1,5 +1,6 @@
 //! Simlicone : aperçu d'une coulée de silicone multicolore.
 //! Usage : simlicone [modèle.stl|obj|projet.simlicone] [--capture image.png [--normale] [--angle radians]
+//!                  [--mode incline|retourne|trou]
 //!                  [--outil couches|verser|pinceau|batonnet]
 //!                  [--animation secondes [--sans-gobelet]]   montre la coulée à cet instant
 //!                  [--export base]]   écrit base.png, base.ply, base.obj et base.simlicone
@@ -14,6 +15,7 @@ mod scene;
 mod surface;
 
 use eframe::{egui, egui_wgpu};
+use simlicone_core::Method;
 
 fn main() -> eframe::Result {
     let mut model = None;
@@ -23,6 +25,7 @@ fn main() -> eframe::Result {
     let mut export = None;
     let mut film_at = None;
     let mut film_cup = true;
+    let mut method = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
@@ -31,6 +34,14 @@ fn main() -> eframe::Result {
             Some("--angle") => pitch = args.next().and_then(|v| v.to_str()?.parse().ok()),
             Some("--animation") => film_at = args.next().and_then(|v| v.to_str()?.parse().ok()),
             Some("--sans-gobelet") => film_cup = false,
+            Some("--mode") => {
+                method = args.next().and_then(|v| match v.to_str()? {
+                    "incline" => Some(Method::Tilt),
+                    "retourne" => Some(Method::Flip),
+                    "trou" => Some(Method::Hole),
+                    _ => None,
+                })
+            }
             Some("--normale") => normal = true,
             Some("--outil") => {
                 demo = args.next().and_then(|v| match v.to_str()? {
@@ -52,5 +63,5 @@ fn main() -> eframe::Result {
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()
     };
-    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup })?))))
+    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method })?))))
 }

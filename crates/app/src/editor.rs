@@ -58,6 +58,8 @@ struct Live {
 pub struct Editor {
     pub design: Design,
     pub tool: Tool,
+    /// Montrer le bord par lequel on verse (inutile si le silicone coule par le fond).
+    pub show_lip: bool,
     color: u8,
     pour_ml: f64,
     shape: PourShape,
@@ -99,6 +101,7 @@ impl Editor {
         let volumes = contents.volumes(design.colors.len(), total);
         Self {
             tool: Tool::Layers,
+            show_lip: true,
             color: 0,
             pour_ml: 10.0,
             shape: PourShape::Column,
@@ -491,7 +494,7 @@ impl Editor {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         painter.image(self.texture.as_ref().unwrap().id(), rect, uv, Color32::WHITE);
         // Repère : le bord par lequel on verse est en +x.
-        if matches!(plane, Plane::Top(_)) {
+        if self.show_lip && matches!(plane, Plane::Top(_)) {
             let x = rect.center().x + (self.container.radius_at(level) / scale) as f32 + 5.0;
             painter.line_segment([Pos2::new(x, rect.center().y - 16.0), Pos2::new(x, rect.center().y + 16.0)], Stroke::new(3.0, WARN));
             painter.text(rect.right_bottom() - egui::vec2(6.0, 5.0), egui::Align2::RIGHT_BOTTOM, "bord verseur", egui::FontId::proportional(11.0), WARN);

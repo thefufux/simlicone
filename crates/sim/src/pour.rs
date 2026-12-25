@@ -1,23 +1,26 @@
-//! Coulée par inclinaison : vidage du gobelet, filet en chute, remplissage du moule.
+//! Coulée : vidage du gobelet (incliné, retourné ou percé), chute, remplissage du moule.
 
-use crate::{Gpu, film::{Film, Track, tilted}, Particle, Solver, SolverConfig, fill};
-use simlicone_core::{Container, GRAVITY, Silicone};
-use simlicone_geometry::{Cell, VoxelGrid, voxelize_container};
+use crate::{Gpu, film::{Film, Track, lift, pivot, tilted}, Particle, Solver, SolverConfig, fill};
+use simlicone_core::{Container, GRAVITY, Method, Silicone, left_above_hole};
+use simlicone_geometry::{Cell, VoxelGrid, pierce, voxelize_container};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct PourConfig {
+    pub method: Method,
+    /// Diamètre du trou (mm), pour `Method::Hole`.
+    pub hole: f64,
     pub container: Container,
     pub silicone: Silicone,
     /// Volume versé dans le contenant (mm³).
     pub volume: f64,
-    /// Durée du geste d'inclinaison (s).
+    /// Durée du geste (inclinaison ou retournement), ou temps d'écoulement par le trou (s).
     pub pour_time: f64,
-    /// Égouttage, gobelet maintenu à `final_tilt` (s).
+    /// Égouttage à l'inclinaison finale (s) ; sans objet pour le trou.
     pub drain_time: f64,
-    /// Inclinaison finale (degrés).
+    /// Inclinaison finale (degrés) du gobelet incliné.
     pub final_tilt: f64,
-    /// Hauteur de chute du bord du gobelet au-dessus du moule (mm).
+    /// Hauteur au-dessus du moule du bec, du point le plus bas du gobelet retourné ou du trou (mm).
     pub fall_height: f64,
     /// Point de versement dans le repère du moule (mm).
     pub target: [f64; 2],
@@ -122,6 +125,36 @@ impl TiltSchedule {
         last + (self.final_tilt - last) * (t - self.pour_time).min(1.0)
     }
 
+}
+
+/// Mouvement du gobelet.
+enum Gesture {
+    Tilt(TiltSchedule),
+    /// Demi-tour en ce nombre de secondes.
+    Flip(f64),
+    Still,
+}
+
+impl Gesture {
+    fn new(cfg: &PourConfig) -> Self {
+        match cfg.method {
+            Method::Tilt => Self::Tilt(TiltSchedule::new(&cfg.container, cfg.volume, cfg.pour_time, cfg.final_tilt.to_radians())),
+            Method::Flip => Self::Flip(cfg.pour_time),
+            Method::Hole => Self::Still,
+        }
+    }
+
+    fn tilt(&self, t: f64) -> f64 {
+        match self {
+            Self::Tilt(s) => s.tilt(t),
+            Self::Flip(time) => {
+                let x = (t / time).clamp(0.0, 1.0);
+                std::f64::consts::PI * x * x * (3.0 - 2.0 * x)
+            }
+            Self::Still => 0.0,
+        }
+    }
+
     fn gravity(&self, t: f64) -> [f64; 3] {
         let (s, c) = self.tilt(t).sin_cos();
         [GRAVITY * s, 0.0, -GRAVITY * c]
@@ -140,11 +173,8 @@ fn arrival_speed(cfg: &PourConfig) -> f64 {
 /// Indice d'une particule dans le gobelet et place dans la section du filet.
 type Exit = (usize, [f64; 2]);
 
-/// Convertit les sorties du gobelet en filet rond tombant dans le moule.
-/// Renvoie les particules et, pour chacune, son indice dans le gobelet, sa place dans la section
-/// et le rapport entre le vrai rayon du filet et celui du calcul.
-fn stream(cup_end: &[Particle], cfg: &PourConfig, sched: &TiltSchedule, mold: &VoxelGrid) -> (Vec<Particle>, Vec<Exit>, Vec<f32>) {
-    const WINDOW: f64 = 0.1;
+/// Instant de sortie et indice des particules sorties du gobelet, dans l'ordre.
+fn exits(cup_end: &[Particle]) -> Vec<(f64, usize)> {
     let mut exits: Vec<(f64, usize)> = cup_end
         .iter()
         .enumerate()
@@ -152,6 +182,15 @@ fn stream(cup_end: &[Particle], cfg: &PourConfig, sched: &TiltSchedule, mold: &V
         .map(|(i, p)| (-p.state as f64, i))
         .collect();
     exits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    exits
+}
+
+/// Convertit les sorties du gobelet en filet rond tombant dans le moule.
+/// Renvoie les particules et, pour chacune, son indice dans le gobelet, sa place dans la section
+/// et de quoi dessiner sa chute (`Film::slim`).
+fn stream(cup_end: &[Particle], cfg: &PourConfig, sched: &Gesture, mold: &VoxelGrid) -> (Vec<Particle>, Vec<Exit>, Vec<[f32; 2]>) {
+    const WINDOW: f64 = 0.1;
+    let exits = exits(cup_end);
     let top = mold.dim[2] as f64 - 1.5;
     let v = arrival_speed(cfg);
     let fall = v / (GRAVITY * 1000.0);
@@ -191,7 +230,75 @@ fn stream(cup_end: &[Particle], cfg: &PourConfig, sched: &TiltSchedule, mold: &V
             out.push(q);
             ids.push((i, o.map(|v| v / radius)));
             // Les quelques particules hors du disque y sont ramenées.
-            slim.push((real / radius.max(o[0].hypot(o[1]))) as f32);
+            slim.push([(real / radius.max(o[0].hypot(o[1]))) as f32, 0.0]);
+        }
+    }
+    (out, ids, slim)
+}
+
+/// Gobelet retourné : la masse sort par toute l'ouverture. Chaque particule tombe librement depuis
+/// son point de sortie, avec sa vitesse ; l'ensemble se resserre en accélérant, à débit conservé.
+fn dump(cup_end: &[Particle], cup: &VoxelGrid, cfg: &PourConfig, gesture: &Gesture, mold: &VoxelGrid, rim: f64) -> (Vec<Particle>, Vec<Exit>, Vec<[f32; 2]>) {
+    const WINDOW: f64 = 0.05;
+    const G: f64 = GRAVITY * 1000.0;
+    struct Fall {
+        index: usize,
+        arrival: f64,
+        /// Point de chute par rapport au point visé, et hauteur d'entrée dans le domaine du moule.
+        at: [f64; 2],
+        z: f64,
+        leaving: f64,
+        landing: f64,
+    }
+    let center = pivot(&cfg.container, Method::Flip);
+    let ceiling = mold.origin[2] + (mold.dim[2] as f64 - 1.5) * mold.dx;
+    let exits = exits(cup_end);
+    let (mut out, mut ids, mut slim) = (Vec::new(), Vec::new(), Vec::new());
+    for group in exits.chunk_by(|a, b| (a.0 / WINDOW).floor() == (b.0 / WINDOW).floor()) {
+        let falls: Vec<Fall> = group
+            .iter()
+            .map(|&(t, index)| {
+                // Vitesse dans l'atelier : celle du silicone dans le gobelet, plus la rotation.
+                const E: f64 = 1e-4;
+                let p = to_mm(cup, cup_end[index].pos);
+                let v = cup_end[index].velocity().map(|v| v as f64 * cfg.dx);
+                let place = |t: f64, p: [f64; 3]| {
+                    let [x, y, z] = tilted(center, gesture.tilt(t), p);
+                    [x, y, z + lift(&cfg.container, Method::Flip, gesture.tilt(t))]
+                };
+                let from = place(t, p);
+                let next = place(t + E, [0, 1, 2].map(|a| p[a] + v[a] * E));
+                let v = [0, 1, 2].map(|a| (next[a] - from[a]) / E);
+                let start = rim + (cfg.fall_height + from[2]).max(0.5 * mold.dx);
+                let z = start.min(ceiling);
+                let landing = (v[2] * v[2] + 2.0 * G * (start - z)).sqrt();
+                let time = (v[2] + landing) / G * ((start > z) as u8 as f64);
+                Fall { index, arrival: t + time, at: [0, 1].map(|a| from[a] + v[a] * time), z, leaving: (-v[2]).max(0.0), landing }
+            })
+            .collect();
+        let mean = |f: &dyn Fn(&Fall) -> f64| falls.iter().map(f).sum::<f64>() / falls.len() as f64;
+        let axis = [mean(&|f| f.at[0]), mean(&|f| f.at[1])];
+        let spread = mean(&|f| (f.at[0] - axis[0]).powi(2) + (f.at[1] - axis[1]).powi(2)).sqrt();
+        // Écart quadratique d'un disque de rayon r : r / racine de 2.
+        let least = (cfg.min_stream_radius * mold.dx / (spread * std::f64::consts::SQRT_2).max(1e-6)).min(1.0);
+        let shrink = (mean(&|f| f.leaving) / mean(&|f| f.landing).max(1e-6)).sqrt().clamp(least, 1.0);
+        for f in &falls {
+            let [x, y] = [0, 1].map(|a| cfg.target[a] + axis[a] + (f.at[a] - axis[a]) * shrink);
+            let q = [x, y, f.z];
+            let mut p = Particle::at_rest([0, 1, 2].map(|a| ((q[a] - mold.origin[a]) / mold.dx) as f32));
+            p.state = f.arrival as f32;
+            let inside = p.pos.iter().zip(mold.dim).all(|(v, n)| (0.0..n as f32).contains(v));
+            if !inside {
+                p.state = -p.state; // à côté du moule
+            }
+            // Au-dessus d'une paroi, la particule se pose dessus.
+            while inside && mold.cells[mold.index(p.pos[0] as usize, p.pos[1] as usize, p.pos[2] as usize)] == Cell::Solid {
+                p.pos[2] += 1.0;
+            }
+            p.affine[2][3] = (-f.landing / mold.dx) as f32;
+            out.push(p);
+            ids.push((f.index, [0.0; 2]));
+            slim.push([0.0, f.leaving as f32]);
         }
     }
     (out, ids, slim)
@@ -199,9 +306,15 @@ fn stream(cup_end: &[Particle], cfg: &PourConfig, sched: &TiltSchedule, mold: &V
 
 /// Hauteur libre à prévoir pour le tas qui se forme sous le filet (mm) : son poids doit
 /// l'écraser aussi vite que le silicone arrive, soit rho g h = 3 mu v / h. Marge de 3.
-fn heap_height(cfg: &PourConfig) -> f64 {
+fn heap_height(cfg: &PourConfig, level: f64) -> f64 {
+    let flow = match cfg.method {
+        Method::Tilt => cfg.volume / cfg.pour_time,
+        // Tout tombe presque d'un bloc : le tas ne dépasse guère la hauteur qu'il avait.
+        Method::Flip => return (1.5 * level).clamp(20.0, 200.0),
+        Method::Hole => (cfg.volume - left_above_hole(&cfg.container, &cfg.silicone, cfg.volume, cfg.hole, 0.1)) / 0.1,
+    };
     let radius = cfg.min_stream_radius * cfg.dx * 1e-3;
-    let v = cfg.volume * 1e-9 / cfg.pour_time / (std::f64::consts::PI * radius * radius);
+    let v = flow * 1e-9 / (std::f64::consts::PI * radius * radius);
     let h = (3.0 * cfg.silicone.kinematic_viscosity() * v / GRAVITY).sqrt();
     (3.0 * h * 1e3).min(120.0)
 }
@@ -213,13 +326,24 @@ pub fn simulate(
     mold: &VoxelGrid,
     mut progress: impl FnMut(f64) -> bool,
 ) -> Result<PourResult, String> {
-    let mold = &mold.raised((heap_height(cfg) / cfg.dx).ceil() as usize);
     let level = cfg.container.fill_height(cfg.volume).ok_or("le contenant est trop petit pour ce volume")?;
-    let cup = voxelize_container(&cfg.container, cfg.dx);
+    // Le domaine du moule va jusqu'à 9 voxels au-dessus du bord, plus le puits qui le ferme.
+    let rim = mold.origin[2] + (mold.dim[2] as f64 - 10.0) * mold.dx;
+    let mold = &mold.raised((heap_height(cfg, level) / cfg.dx).ceil() as usize);
+    let mut cup = voxelize_container(&cfg.container, cfg.dx);
+    if cfg.method == Method::Hole {
+        pierce(&mut cup, cfg.hole);
+    }
     let start = fill(&cup, |c| c[2] < level);
-    let sched = TiltSchedule::new(&cfg.container, cfg.volume, cfg.pour_time, cfg.final_tilt.to_radians());
+    let sched = Gesture::new(cfg);
+    // Fin du geste, égouttage compris. Le retournement est bref : pas plus fin.
+    let (cup_time, cup_dt) = match cfg.method {
+        Method::Tilt => (cfg.pour_time + 1.0 + cfg.drain_time, cfg.dt[0]),
+        Method::Flip => (cfg.pour_time + cfg.drain_time, cfg.dt[0].min(cfg.dt[1])),
+        Method::Hole => (cfg.pour_time, cfg.dt[0]),
+    };
     let solver_cfg = SolverConfig {
-        dt: cfg.dt[0],
+        dt: cup_dt,
         viscosity: cfg.silicone.kinematic_viscosity(),
         viscosity_iters: None,
         pressure_iters: cfg.pressure_iters,
@@ -228,7 +352,7 @@ pub fn simulate(
     };
     // Petits lots : l'interface partage le GPU et doit rester fluide.
     const CHUNK: usize = 8;
-    let cup_steps = ((cfg.pour_time + 1.0 + cfg.drain_time) / cfg.dt[0]).ceil() as usize;
+    let cup_steps = (cup_time / cup_dt).ceil() as usize;
     let mut run = |s: &mut Solver, dt: f64, steps: usize, span: [f64; 2], g: &dyn Fn(f64) -> [f64; 3], track: &mut Option<Track>| {
         for first in (0..steps).step_by(CHUNK) {
             let n = CHUNK.min(steps - first);
@@ -245,21 +369,22 @@ pub fn simulate(
     };
 
     // Avancement annoncé en proportion du nombre de pas.
-    let steps = [cup_steps as f64, (cfg.pour_time + 1.0 + cfg.drain_time) / cfg.dt[1], cfg.settle_time / cfg.dt[2]];
+    let steps = [cup_steps as f64, cup_time / cfg.dt[1], cfg.settle_time / cfg.dt[2]];
     let all = steps.iter().sum::<f64>();
     let split = [steps[0] / all, (steps[0] + steps[1]) / all];
 
     let clock = Instant::now();
-    let film_rate = Some(cfg.film_rate).filter(|r| *r > 0.0);
-    let mut cup_track = film_rate.map(|r| Track::new(&cup, &start, cup_steps as f64 * cfg.dt[0], r));
+    // Un retournement dure une seconde : il faut plus d'images pour le suivre.
+    let film_rate = Some(cfg.film_rate * if cfg.method == Method::Flip { 3.0 } else { 1.0 }).filter(|r| *r > 0.0);
+    let mut cup_track = film_rate.map(|r| Track::new(&cup, &start, cup_steps as f64 * cup_dt, r));
     let mut solver = Solver::new(gpu, &cup, &start, solver_cfg);
-    run(&mut solver, cfg.dt[0], cup_steps, [0.0, split[0]], &|t| sched.gravity(t), &mut cup_track)?;
+    run(&mut solver, cup_dt, cup_steps, [0.0, split[0]], &|t| sched.gravity(t), &mut cup_track)?;
     let cup_end = solver.particles();
     if let Some(track) = &mut cup_track {
         track.push(solver.time(), &cup_end);
         for (i, p) in cup_end.iter().enumerate().filter(|(_, p)| p.state < 0.0) {
             // Les sorties ne sont connues qu'au pas de temps près : on les étale pour un filet continu.
-            let time = -p.state as f64 - cfg.dt[0] * (i as f64 * 0.618034).fract();
+            let time = -p.state as f64 - cup_dt * (i as f64 * 0.618034).fract();
             let [x, y, z] = to_mm(&cup, p.pos).map(|v| v as f32);
             track.leave[i] = [x, y, z, time as f32];
         }
@@ -267,11 +392,17 @@ pub fn simulate(
     let cup_residual = solver.pressure_residual();
     let viscosity_iters = solver.viscosity_iters();
     drop(solver);
-    let cup_time = clock.elapsed();
+    let cup_clock = clock.elapsed();
 
     let clock = Instant::now();
-    let (falling, ids, slim) = stream(&cup_end, cfg, &sched, mold);
-    let last = falling.last().ok_or("aucun silicone n'est sorti du contenant")?.state as f64;
+    let (falling, ids, slim) = match cfg.method {
+        Method::Flip => dump(&cup_end, &cup, cfg, &sched, mold, rim),
+        _ => stream(&cup_end, cfg, &sched, mold),
+    };
+    if falling.is_empty() {
+        return Err("aucun silicone n'est sorti du contenant".into());
+    }
+    let last = falling.iter().map(|p| p.state).fold(0.0, f32::max) as f64;
     let fill_steps = (last / cfg.dt[1]).ceil() as usize + 1;
     let settle_steps = (cfg.settle_time / cfg.dt[2]).ceil() as usize;
     let mold_steps = fill_steps + settle_steps;
@@ -282,17 +413,22 @@ pub fn simulate(
     solver.set_dt(cfg.dt[2]);
     run(&mut solver, cfg.dt[2], settle_steps, [split[1], 1.0], &down, &mut mold_track)?;
     let mold_end = solver.particles();
+    let hold = pivot(&cfg.container, cfg.method);
     let film = cup_track.zip(mold_track).map(|(cup_track, mut track)| {
         track.push(solver.time(), &mold_end);
         for (leave, &(i, _)) in track.leave.iter_mut().zip(&ids) {
             let [x, y, z, time] = cup_track.leave[i];
-            let [x, y, z] = tilted(&cfg.container, sched.tilt(time as f64), [x as f64, y as f64, z as f64]).map(|v| v as f32);
-            *leave = [x, y, z, time];
+            let tilt = sched.tilt(time as f64);
+            let [x, y, z] = tilted(hold, tilt, [x as f64, y as f64, z as f64]);
+            *leave = [x as f32, y as f32, (z + lift(&cfg.container, cfg.method, tilt)) as f32, time];
         }
         Film {
             origins: start.iter().map(|p| to_mm(&cup, p.pos).map(|v| v as f32)).collect(),
             from: ids.iter().map(|&(i, _)| i as u32).collect(),
             container: cfg.container,
+            pivot: hold,
+            method: cfg.method,
+            hole: if cfg.method == Method::Hole { cfg.hole } else { 0.0 },
             tilts: cup_track.times.iter().map(|&t| sched.tilt(t as f64) as f32).collect(),
             fall_height: cfg.fall_height as f32,
             axis: cfg.target.map(|v| v as f32),
@@ -318,7 +454,7 @@ pub fn simulate(
         left_in_container: start.len() - falling.len(),
         cup_steps,
         mold_steps,
-        cup_time,
+        cup_time: cup_clock,
         mold_time,
         residuals: [cup_residual, mold_residual],
         viscosity_iters,

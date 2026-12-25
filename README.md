@@ -16,7 +16,10 @@ L'utilisateur renseigne les informations de base :
     - Diamètre du fond (pour un contenant évasé)
 - Viscosité du silicone (cps)
 - Densité du silicone (g/cm3)
-- Versement : hauteur de chute, durée, point de versement, marge de perte (silicone resté dans le contenant)
+- Versement :
+  - Mode : **incliné** (par le bord, peu à peu), **retourné** (d'un coup) ou **trou au fond** (diamètre du trou)
+  - Hauteur de chute, durée, point de versement
+  - Marge de perte (silicone resté dans le contenant)
 
 Le logiciel calcule ensuite le volume de silicone nécessaire puis affiche un aperçu du résultat final (rendu) et un éditeur du silicone liquide dans son contenant. L'utilisateur peut ensuite ajouter ou retirer des couleurs dans le silicone présent dans le contenant et voir en temps réel le résultat final après coulée.
 
@@ -25,6 +28,8 @@ Le logiciel calcule ensuite le volume de silicone nécessaire puis affiche un ap
 - Toutes les couleurs partagent la même densité et la même viscosité.
 - Le résultat est plausible, pas exact : les veines plus fines que la maille (1,5 à 2 mm) ne sont pas reproduites.
 - Durcissement, bulles et vibrations sont ignorés.
+- Contenant retourné : l'air entre librement. Un gobelet qui « glougloute » se viderait moins vite. Il reste aussi beaucoup de silicone sur la paroi, d'où une marge de perte de 45 % par défaut.
+- Trou au fond : le trou est ouvert d'un coup, et un silicone très visqueux peut ne pas finir de couler dans le temps donné (le logiciel le signale).
 
 ## Utilisation
 
@@ -56,7 +61,7 @@ Le [protocole](docs/coulee-test/PROTOCOLE.md) explique comment comparer le calcu
 
 ## État
 
-Fait : solveur GPU, coulée par gobelet incliné, import STL/OBJ, moule et avertissements, interface 3D, éditeur de couleurs avec annulation, projets, exports.
-À faire : gobelet retourné, trou au fond, calibration sur de vraies coulées (protocole prêt).
+Fait : solveur GPU, coulée par gobelet incliné, retourné ou percé, import STL/OBJ, moule et avertissements, interface 3D, éditeur de couleurs avec annulation, projets, exports.
+À faire : calibration sur de vraies coulées (protocole prêt).
 
-Essais sans interface : `cargo run -p simlicone-cli -- --model exemple --out out/essai`.
+Essais sans interface : `cargo run -p simlicone-cli -- --model exemple --out out/essai` (`--mode retourne`, ou `--mode trou --trou 15`).

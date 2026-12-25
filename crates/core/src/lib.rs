@@ -74,6 +74,31 @@ impl Silicone {
     }
 }
 
+/// Façon de vider le contenant dans le moule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Method {
+    /// Versé par le bord, en l'inclinant peu à peu.
+    #[default]
+    Tilt,
+    /// Renversé d'un coup au-dessus du moule.
+    Flip,
+    /// Tenu droit, percé d'un trou au centre du fond.
+    Hole,
+}
+
+/// Volume (mm³) encore dans le contenant après `time` secondes d'écoulement par un trou au fond.
+/// Débit très visqueux à travers une paroi mince (Sampson), sortie à l'air libre : 2 a³ rho g h / (3 mu),
+/// le double d'un trou noyé, qui freine aussi de l'autre côté. Ignore la couche mince qui reste sur le
+/// fond à la fin.
+pub fn left_above_hole(c: &Container, s: &Silicone, volume: f64, diameter: f64, time: f64) -> f64 {
+    const STEPS: usize = 2000;
+    let a = 0.5 * diameter;
+    // mm³ . (1/s²) . mm . / (mm²/s) : la viscosité cinématique passe de m² à mm².
+    let rate = 2.0 * a.powi(3) * GRAVITY * 1e3 / (3.0 * s.kinematic_viscosity() * 1e6);
+    let dt = time / STEPS as f64;
+    (0..STEPS).fold(volume, |v, _| (v - rate * c.fill_height(v).unwrap_or(c.height) * dt).max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -110,15 +110,15 @@ struct Film {
     corner: vec4<f32>, // coin du domaine (mm), w = pas de position (mm)
     time: vec4<f32>,   // instant affiché, image précédente, image suivante (s), rayon des billes (mm)
     jet: vec4<f32>,    // axe du filet (mm), vitesse à l'arrivée (mm/s), chute avant d'être rond (mm)
-    pivot: vec4<f32>,  // bec dans le repère de la pièce (mm), w = pesanteur (mm/s²)
-    tilt: vec4<f32>,   // cosinus, sinus, bec dans le repère du gobelet (x, z) ; nul pour le moule
+    pivot: vec4<f32>,  // point tenu au-dessus du moule, bec ou centre (mm), w = pesanteur (mm/s²)
+    tilt: vec4<f32>,   // cosinus, sinus, ce même point dans le repère du gobelet (x, z) ; nul pour le moule
 }
 @group(1) @binding(0) var<uniform> F: Film;
 @group(1) @binding(1) var<storage, read> frame_a: array<vec2<u32>>;
 @group(1) @binding(2) var<storage, read> frame_b: array<vec2<u32>>;
 @group(1) @binding(3) var<storage, read> leave: array<vec4<f32>>; // point et instant de sortie du gobelet
 @group(1) @binding(4) var<storage, read> film_ids: array<u32>;
-@group(1) @binding(5) var<storage, read> slim: array<f32>;
+@group(1) @binding(5) var<storage, read> slim: array<vec2<f32>>; // finesse du filet (0 : pas de filet), vitesse de sortie (mm/s)
 
 const FLYING = 0xffffu;
 const GONE = 0xfffeu;
@@ -160,18 +160,22 @@ fn place(i: u32) -> vec4<f32> {
         let out = leave[i];
         let s = t - out.w;
         if (s < 0.0) { return vec4<f32>(0.0); }
-        let fallen = 0.5 * F.pivot.w * s * s;
+        let fallen = slim[i].y * s + 0.5 * F.pivot.w * s * s;
         // La nappe qui quitte le bec se resserre en un filet, plus fin que celui du calcul et
         // qui s'amincit en accélérant.
-        let thin = slim[i] * sqrt(F.jet.z / max(F.pivot.w * s, 0.3 * F.jet.z));
+        let thin = slim[i].x * sqrt(F.jet.z / max(F.pivot.w * s, 0.3 * F.jet.z));
         // Le bord des billes, et non leur centre, doit suivre le contour du filet.
         let wide = thin * (before.xy - F.jet.xy);
         let inset = max(1.0 - 0.8 * F.time.w / max(length(wide), 1e-3), 0.0);
-        let xy = mix(out.xy, F.jet.xy + inset * wide, smoothstep(0.0, F.jet.w, fallen));
+        var xy = mix(out.xy, F.jet.xy + inset * wide, smoothstep(0.0, F.jet.w, fallen));
+        // Gobelet retourné : chaque bille va droit à son point de chute.
+        let drop = max(out.z - after.z, 1.0);
+        if (slim[i].x == 0.0) { xy = mix(out.xy, before.xy, clamp(fallen / max(select(drop, out.z, b.y == FLYING), 1.0), 0.0, 1.0)); }
         let z = out.z - fallen;
         if (b.y == FLYING || z > after.z) { return vec4<f32>(xy, max(z, 0.0), 1.0); }
         before = vec3<f32>(xy, after.z);
-        start = out.w + sqrt(2.0 * max(out.z - after.z, 0.0) / F.pivot.w);
+        let v0 = slim[i].y;
+        start = out.w + (sqrt(v0 * v0 + 2.0 * F.pivot.w * max(out.z - after.z, 0.0)) - v0) / F.pivot.w;
     }
     return vec4<f32>(mix(before, after, clamp((t - start) / max(F.time.z - start, 1e-3), 0.0, 1.0)), 1.0);
 }
@@ -184,7 +188,7 @@ fn ball_vertex(@builtin(vertex_index) n: u32, @builtin(instance_index) i: u32) -
 }
 
 fn place_any(i: u32) -> vec4<f32> {
-    if (F.tilt.w > 0.0) { return place_in_cup(i); }
+    if (any(F.tilt.xy != vec2<f32>(0.0))) { return place_in_cup(i); }
     return place(i);
 }
 

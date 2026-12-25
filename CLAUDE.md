@@ -41,6 +41,13 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 - Les parois du moule montent de 6 voxels au-dessus du bord pour que l'excédent se nivelle.
 - `SurfaceMap::color` et `pattern` (`scene.wgsl`) font le même calcul : les modifier ensemble.
 
+## Modes de coulée (`Method`)
+- Incliné : `stream` refait un filet rond. Retourné : `dump` fait tomber chaque particule depuis son point de sortie. Trou : `pierce` perce le fond, puis `stream`. `pivot` donne le point du gobelet tenu au-dessus du moule, `lift` soulève le gobelet pendant le demi-tour.
+- Le mode incliné ne doit pas changer d'un bit quand on touche aux autres : comparer `traceurs.bin` (CLI, `--out`) avant et après.
+- Repères, disque 90x15 : le trou suit la loi de Sampson à 20 % près (`left_above_hole`, sortie à l'air libre) tant que le niveau est haut ; le retourné laisse 37 à 40 ml à 5000 cps, un film de paroi conforme à racine(nu z / g t), d'où la marge de 45 %.
+- Trou : le motif moucheté en Brouillon vient de veines plus fines que la maille (il s'affine avec elle), pas du pas de temps.
+- Non simulé : l'air piégé dans le gobelet retourné, le bouchon qu'on retire.
+
 ## Animation de la coulée
 - `film.rs` (`sim`) : une piste par domaine (gobelet, moule), positions sur 16 bits, 5 images/s, 600 Mo au plus par piste ; non enregistré dans le projet. Une bille disparaît du gobelet à l'instant `leave.w`, où celle du moule prend le relais (`place_in_cup` et `place`, `scene.wgsl`).
 - Le filet est reconstruit en chute libre depuis le bec : la nappe s'y resserre par simple fondu, ce n'est pas un calcul.
@@ -50,5 +57,5 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 
 ## Commandes
 - `cargo test` (GPU requis)
-- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--outil batonnet] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
+- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
 - `cargo run -p simlicone-cli -- --pour 5 --drain 3 --out out/x` ; `--against out/ref` compare à une coulée de même maille et même volume. `--faces out/ref` compare les faces des essais A et B entre deux finesses.

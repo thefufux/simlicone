@@ -3,7 +3,7 @@
 //! d'origine et sans refaire la simulation.
 
 use serde::{Deserialize, Serialize};
-use simlicone_core::{Container, Design, Silicone};
+use simlicone_core::{Container, Design, Method, Silicone};
 use simlicone_geometry::{Mesh, Up};
 use simlicone_sim::surface::SurfaceMap;
 use std::fs::File;
@@ -29,6 +29,11 @@ pub struct Settings {
     pub up: Up,
     pub container: Container,
     pub silicone: Silicone,
+    #[serde(default)]
+    pub method: Method,
+    /// Diamètre du trou au fond (mm), pour ce seul mode.
+    #[serde(default = "default_hole")]
+    pub hole: f64,
     /// Silicone préparé en plus du volume de la pièce (%).
     pub margin: f64,
     pub pour_time: f64,
@@ -50,11 +55,35 @@ pub fn silicone_ok(s: &Silicone) -> bool {
     within(&[(s.viscosity_cps, 500.0, 200_000.0), (s.density_g_cm3, 0.8, 2.0)])
 }
 
+/// Diamètres de trou permis (mm).
+pub const HOLE: (f64, f64) = (4.0, 60.0);
+
+fn default_hole() -> f64 {
+    15.0
+}
+
+/// Durées permises (s) : geste de versement, demi-tour ou écoulement.
+pub fn pour_times(method: Method) -> std::ops::RangeInclusive<f64> {
+    if method == Method::Flip { 0.3..=5.0 } else { 2.0..=90.0 }
+}
+
 impl Settings {
+    /// Change de mode avec les réglages habituels du nouveau : ceux de l'ancien n'y ont pas de sens.
+    pub fn set_method(&mut self, method: Method) {
+        self.method = method;
+        (self.pour_time, self.fall_height, self.margin) = match method {
+            Method::Tilt => (20.0, 100.0, 15.0),
+            // Le film resté sur toute la paroi retient bien plus de silicone.
+            Method::Flip => (1.0, 30.0, 45.0),
+            Method::Hole => (20.0, 100.0, 15.0),
+        };
+    }
+
     fn validate(&self) -> Result<(), String> {
         let ok = container_ok(&self.container)
             && silicone_ok(&self.silicone)
-            && within(&[(self.margin, 0.0, 100.0), (self.pour_time, 2.0, 90.0), (self.fall_height, 5.0, 600.0)])
+            && within(&[(self.margin, 0.0, 100.0), (self.fall_height, 5.0, 600.0), (self.hole, HOLE.0, HOLE.1)])
+            && pour_times(self.method).contains(&self.pour_time)
             && self.target.is_none_or(|t| t.iter().all(|v| v.is_finite()));
         if ok { Ok(()) } else { Err("réglages hors limites".into()) }
     }
@@ -268,6 +297,8 @@ pub mod tests {
             up: Up::YMinus,
             container: Container { top_diameter: 80.1, bottom_diameter: 60.0, height: 100.0 / 3.0 },
             silicone: Silicone { viscosity_cps: 5000.0, density_g_cm3: 1.1 },
+            method: Method::Hole,
+            hole: 12.5,
             margin: 15.0,
             pour_time: 20.0,
             fall_height: 100.0,
@@ -317,6 +348,18 @@ pub mod tests {
         Project { outcome: None, ..project }.save(&path).unwrap();
         assert!(load(&path).unwrap().outcome.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_from_before_the_methods_still_load() {
+        let old = r#"{"up":"ZPlus","container":{"top_diameter":80.0,"bottom_diameter":60.0,"height":100.0},
+            "silicone":{"viscosity_cps":5000.0,"density_g_cm3":1.1},"margin":15.0,"pour_time":20.0,"fall_height":100.0,"target":null,"quality":"Normal"}"#;
+        let mut s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((s.method, s.hole, s.validate()), (Method::Tilt, 15.0, Ok(())));
+        for method in [Method::Flip, Method::Hole, Method::Tilt] {
+            s.set_method(method);
+            assert_eq!(s.validate(), Ok(()));
+        }
     }
 
     #[test]

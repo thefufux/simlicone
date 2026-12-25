@@ -2,7 +2,7 @@
 //! du moule. Le filet n'est pas simulé ; on garde de quoi le dessiner entre les deux.
 
 use crate::Particle;
-use simlicone_core::Container;
+use simlicone_core::{Container, Method};
 use simlicone_geometry::VoxelGrid;
 
 /// Taille maximale des images d'une piste en mémoire (octets) : au-delà, on enregistre moins souvent.
@@ -91,25 +91,47 @@ pub struct Film {
     /// Rang dans le gobelet de chaque particule du moule.
     pub from: Vec<u32>,
     pub container: Container,
+    /// Point du gobelet (x, z, dans son repère) tenu à l'aplomb du point visé.
+    pub pivot: [f64; 2],
+    pub method: Method,
+    /// Diamètre du trou au fond (mm), 0 sinon.
+    pub hole: f64,
     /// Inclinaison du gobelet (rad) à chaque image de `cup`.
     pub tilts: Vec<f32>,
-    /// Hauteur du bec au-dessus du bord du moule, et point visé (mm).
+    /// Hauteur de ce point au-dessus du bord du moule, et point visé (mm).
     pub fall_height: f32,
     pub axis: [f32; 2],
     /// Vitesse du filet à l'arrivée (mm/s).
     pub speed: f32,
-    /// Par particule du moule : vrai rayon du filet, rapporté à celui du calcul.
-    pub slim: Vec<f32>,
+    /// Par particule du moule : vrai rayon du filet, rapporté à celui du calcul (0 : elle tombe droit
+    /// vers son point de chute, sans filet), et vitesse vers le bas à la sortie (mm/s).
+    pub slim: Vec<[f32; 2]>,
 }
 
-/// Bec du gobelet dans son propre repère (x, z) : il verse vers +x.
-pub fn lip(c: &Container) -> [f64; 2] {
-    [0.5 * c.top_diameter, c.height]
+/// Point du gobelet (x, z, dans son repère) tenu à l'aplomb du point visé : le bec, côté +x, le
+/// centre de l'ouverture ou le trou.
+pub fn pivot(c: &Container, method: Method) -> [f64; 2] {
+    match method {
+        Method::Tilt => [0.5 * c.top_diameter, c.height],
+        Method::Flip => [0.0, c.height],
+        Method::Hole => [0.0, 0.0],
+    }
 }
 
-/// Du repère du gobelet à celui de la pièce, gobelet incliné de `tilt` et bec à l'origine.
-pub fn tilted(c: &Container, tilt: f64, p: [f64; 3]) -> [f64; 3] {
-    let ([lx, lz], (s, co)) = (lip(c), tilt.sin_cos());
+/// Hauteur du pivot au-dessus de la hauteur de chute (mm). On soulève le gobelet en le retournant :
+/// c'est son point le plus bas qui reste à cette hauteur.
+pub fn lift(c: &Container, method: Method, tilt: f64) -> f64 {
+    if method != Method::Flip {
+        return 0.0;
+    }
+    let (s, co) = tilt.sin_cos();
+    let low = |r: f64, z: f64| (z - c.height) * co - r * s.abs();
+    -low(0.5 * c.top_diameter, c.height).min(low(0.5 * c.bottom_diameter, 0.0))
+}
+
+/// Du repère du gobelet à celui de la pièce, gobelet incliné de `tilt` autour de `pivot`, mis à l'origine.
+pub fn tilted([lx, lz]: [f64; 2], tilt: f64, p: [f64; 3]) -> [f64; 3] {
+    let (s, co) = tilt.sin_cos();
     let (x, z) = (p[0] - lx, p[2] - lz);
     [x * co + z * s, p[1], z * co - x * s]
 }
@@ -167,13 +189,26 @@ mod tests {
     }
 
     #[test]
+    fn flipped_cup_never_goes_below_its_height() {
+        let c = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
+        let hold = pivot(&c, Method::Flip);
+        for i in 0..=60 {
+            let tilt = std::f64::consts::PI * i as f64 / 60.0;
+            let corners = [[40.0, 0.0, 100.0], [-40.0, 0.0, 100.0], [30.0, 0.0, 0.0], [-30.0, 0.0, 0.0]];
+            let low = corners.map(|p| tilted(hold, tilt, p)[2]).into_iter().fold(f64::MAX, f64::min);
+            assert!((low + lift(&c, Method::Flip, tilt)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn cup_turns_around_its_lip() {
         let c = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
+        let lip = pivot(&c, Method::Tilt);
         let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
         for tilt in [0.0, 1.0, 2.3] {
-            assert!(near(tilted(&c, tilt, [40.0, 0.0, 100.0]), [0.0; 3]));
+            assert!(near(tilted(lip, tilt, [40.0, 0.0, 100.0]), [0.0; 3]));
         }
         // Couché à 90°, le fond part à l'opposé du sens de versement.
-        assert!(near(tilted(&c, std::f64::consts::FRAC_PI_2, [40.0, 5.0, 0.0]), [-100.0, 5.0, 0.0]));
+        assert!(near(tilted(lip, std::f64::consts::FRAC_PI_2, [40.0, 5.0, 0.0]), [-100.0, 5.0, 0.0]));
     }
 }

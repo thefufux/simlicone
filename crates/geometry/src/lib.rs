@@ -7,6 +7,7 @@ pub use mesh::{Mesh, Up};
 pub use mold::Mold;
 
 use simlicone_core::Container;
+use std::f64::consts::PI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -102,6 +103,30 @@ pub fn voxelize_container(c: &Container, dx: f64) -> VoxelGrid {
     })
 }
 
+/// Perce le fond d'un contenant voxelisé : ce qui passe sous z = 0 quitte la simulation. Le trou
+/// prend, du centre vers le bord, le nombre de voxels qui approche le mieux son aire.
+pub fn pierce(grid: &mut VoxelGrid, diameter: f64) {
+    let layer = grid.dim[0] * grid.dim[1];
+    let mut below: Vec<(f64, usize)> = (2 * layer..3 * layer)
+        .map(|i| {
+            let c = grid.center(i);
+            (((c[0].powi(2) + c[1].powi(2)) * 1e6).round(), i)
+        })
+        .collect();
+    below.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let wanted = 0.25 * PI * diameter * diameter / (grid.dx * grid.dx);
+    // Par couronnes entières, pour un trou symétrique.
+    let mut taken = 0;
+    while taken < below.len() {
+        let ring = below[taken..].iter().take_while(|b| b.0 == below[taken].0).count();
+        if taken > 0 && wanted - (taken as f64) < 0.5 * ring as f64 {
+            break;
+        }
+        taken += ring;
+    }
+    below[..taken].iter().for_each(|b| grid.cells[b.1] = Cell::Sink);
+}
+
 /// Taille de grille d'un moule ouvert.
 pub(crate) fn mold_dims(half_extent: [f64; 2], height: f64, dx: f64) -> [usize; 3] {
     let n = |h: f64| 2 * ((h / dx).ceil() as usize + 4);
@@ -138,6 +163,21 @@ pub fn voxelize_open_mold(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hole_area() {
+        let c = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
+        for (dx, limit) in [(2.1, 0.2), (1.2, 0.08)] {
+            for d in [10.0, 15.0, 24.0] {
+                let mut g = voxelize_container(&c, dx);
+                let count = |g: &VoxelGrid| (0..g.cells.len()).filter(|&i| g.cells[i] == Cell::Sink && g.center(i)[2] < 0.0).count();
+                assert_eq!(count(&g), 0);
+                pierce(&mut g, d);
+                let err = count(&g) as f64 * dx * dx / (0.25 * PI * d * d) - 1.0;
+                assert!(err.abs() < limit, "trou de {d} mm, maille {dx} : aire fausse de {err:.2}");
+            }
+        }
+    }
 
     #[test]
     fn container_voxel_volume() {

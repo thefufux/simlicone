@@ -30,6 +30,7 @@ fn main() -> eframe::Result {
     let mut method = None;
     let mut wish = None;
     let mut exact = false;
+    let mut clear = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
@@ -48,6 +49,11 @@ fn main() -> eframe::Result {
             }
             Some("--normale") => normal = true,
             Some("--precis") => exact = true,
+            // Rangs des couleurs, à partir de 1 : « 1,3 ».
+            Some("--transparent") => {
+                let list = args.next().and_then(|v| v.into_string().ok()).unwrap_or_default();
+                clear = list.split(',').filter_map(|n| n.trim().parse::<usize>().ok()?.checked_sub(1)).collect();
+            }
             Some("--souhait") => wish = args.next().map(|v| if v == "voulu" { app::View::Wish } else { app::View::Part }),
             Some("--outil") => {
                 demo = args.next().and_then(|v| match v.to_str()? {
@@ -69,5 +75,5 @@ fn main() -> eframe::Result {
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()
     };
-    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish, exact })?))))
+    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, clear, film_at, film_cup, method, wish, exact })?))))
 }

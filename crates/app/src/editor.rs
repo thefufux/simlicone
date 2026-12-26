@@ -63,6 +63,8 @@ pub struct Editor {
     /// Montrer le bord par lequel on verse (inutile si le silicone coule par le fond).
     pub show_lip: bool,
     color: u8,
+    /// Couleurs transparentes dans l'aperçu. Simple réglage d'affichage : ni historique, ni projet.
+    clear: Vec<bool>,
     pour_ml: f64,
     shape: PourShape,
     brush_diameter: f64,
@@ -106,6 +108,7 @@ impl Editor {
             tool: Tool::Layers,
             show_lip: true,
             color: 0,
+            clear: vec![],
             pour_ml: 10.0,
             shape: PourShape::Column,
             brush_diameter: 8.0,
@@ -149,8 +152,18 @@ impl Editor {
         }
     }
 
+    /// Cette couleur est-elle transparente dans l'aperçu du contenant ?
+    pub fn is_clear(&self, color: usize) -> bool {
+        self.clear.get(color).copied().unwrap_or(false)
+    }
+
+    pub fn set_clear(&mut self, colors: &[usize]) {
+        self.clear = (0..self.design.colors.len()).map(|i| colors.contains(&i)).collect();
+    }
+
     /// Remplace tout par un projet ouvert ; l'historique repart de zéro.
     pub fn load(&mut self, design: Design) {
+        self.clear.clear();
         self.live = None;
         self.color = 0;
         self.history = vec![design.clone()];
@@ -228,6 +241,10 @@ impl Editor {
             return;
         }
         self.cursor = if forward { self.cursor + 1 } else { self.cursor - 1 };
+        // Une couleur rendue ou reprise décale les rangs : on ne sait plus laquelle était transparente.
+        if self.history[self.cursor].colors.len() != self.design.colors.len() {
+            self.clear.clear();
+        }
         self.design.clone_from(&self.history[self.cursor]);
         self.color = self.color.min(self.design.colors.len() as u8 - 1);
     }
@@ -252,6 +269,7 @@ impl Editor {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, silicone: &Silicone) -> Change {
         let drawing = self.live.is_some();
+        let clear = self.clear.clone();
         self.toolbar(ui);
         self.palette_ui(ui, silicone);
         ui.add_space(10.0);
@@ -282,7 +300,7 @@ impl Editor {
             self.texture_plane = None;
         }
         self.record(down || ui.ctx().egui_wants_keyboard_input());
-        Change { palette, contents }
+        Change { palette: palette || self.clear != clear, contents }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -314,12 +332,14 @@ impl Editor {
     fn palette_ui(&mut self, ui: &mut egui::Ui, silicone: &Silicone) {
         section(ui, "Couleurs à préparer");
         let mut remove = None;
-        egui::Grid::new("palette").num_columns(4).min_col_width(18.0).spacing([8.0, 4.0]).show(ui, |ui| {
+        self.clear.resize(self.design.colors.len(), false);
+        egui::Grid::new("palette").num_columns(5).min_col_width(18.0).spacing([8.0, 4.0]).show(ui, |ui| {
             for i in 0..self.design.colors.len() {
                 ui.radio_value(&mut self.color, i as u8, "").on_hover_text("Couleur des outils");
                 ui.color_edit_button_srgb(&mut self.design.colors[i]);
                 let v = self.volumes.get(i).copied().unwrap_or(0.0);
                 ui.label(muted(format!("{:.1} ml, {:.1} g", v / 1e3, silicone.mass_g(v))));
+                ui.toggle_value(&mut self.clear[i], "Transparent").on_hover_text("Voir à travers cette couleur dans l'aperçu du contenant. La pièce ne change pas.");
                 let free = !self.design.uses(i as u8) && self.design.colors.len() > 1;
                 if ui.add_enabled(free, egui::Button::new("×").small()).on_disabled_hover_text("Couleur utilisée").clicked() {
                     remove = Some(i as u8);
@@ -329,6 +349,7 @@ impl Editor {
         });
         if let Some(c) = remove {
             self.design.remove_color(c);
+            self.clear.remove(c as usize);
             if self.color > c || self.color as usize >= self.design.colors.len() {
                 self.color -= 1;
             }
@@ -336,6 +357,7 @@ impl Editor {
         let n = self.design.colors.len();
         if ui.add_enabled(n < Design::MAX_COLORS, egui::Button::new("Ajouter une couleur")).clicked() {
             self.design.colors.push(SWATCHES[n % SWATCHES.len()]);
+            self.clear.push(false);
             self.color = n as u8;
         }
     }
@@ -343,7 +365,7 @@ impl Editor {
     fn layers_ui(&mut self, ui: &mut egui::Ui) {
         if self.is_exact() {
             ui.label("Contenu « au plus précis », calculé point par point : il ne peut pas être versé à la main.");
-            ui.label(muted("Pour voir l'intérieur, ouvre Pinceau et déplace la coupe. Retire le contenu calculé pour retrouver tes couches.".into()));
+            ui.label(muted("Pour voir l'intérieur, rends une couleur transparente, ou ouvre Pinceau et déplace la coupe. Retire le contenu calculé pour retrouver tes couches.".into()));
             self.edits_ui(ui);
             return;
         }
@@ -838,6 +860,22 @@ mod tests {
         assert_eq!(ids(&b), [3, 1]);
         b.key(Key::Z);
         assert!(b.editor.design == before && ids(&b) == [0, 3]);
+    }
+
+    #[test]
+    fn transparency_is_display_only_and_follows_its_color() {
+        let mut b = Bench::new(Tool::Layers);
+        b.editor.design.colors.insert(0, [9; 3]);
+        b.editor.design.layers.iter_mut().for_each(|l| l.color += 1);
+        b.frame(vec![]);
+        let (design, steps) = (b.editor.design.clone(), b.editor.history.len());
+        b.editor.set_clear(&[2]);
+        b.frame(vec![]);
+        assert!(b.editor.is_clear(2) && !b.editor.is_clear(1) && !b.editor.is_clear(99));
+        assert!(b.editor.design == design && b.editor.history.len() == steps);
+        // Annuler l'ajout décale les rangs : tout redevient opaque plutôt que de se tromper.
+        b.key(Key::Z);
+        assert!((0..5).all(|i| !b.editor.is_clear(i)));
     }
 
     #[test]

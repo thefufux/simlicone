@@ -16,6 +16,7 @@ La couleur n'influence pas l'écoulement : on simule une fois, chaque particule 
 - `Edit::Pour` est l'ancien versement, qui remplace la couleur : ne plus en créer, mais le garder pour les anciens projets.
 - Un trait de pinceau fait avant un versement est abaissé d'autant (`Contents::full`), pour remonter avec les couches.
 - `Editor` (`app`) ne dépend pas du rendu : ses tests rejouent de vrais gestes de souris sans GPU.
+- Couleur transparente (`Editor.clear`, `palette[i].w`) : affichage seul, hors historique et projet. `liquid` (`scene.wgsl`) suit alors le regard dans la texture du contenu jusqu'à la première couleur opaque. Sans transparence, l'image doit rester identique au pixel près.
 - Le bâtonnet dérive d'une fonction de courant (volumes conservés) ; il ne simule pas le silicone.
 
 ## Fiabilité (disque 90x15, sans vraie coulée à ce jour)
@@ -71,5 +72,5 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 
 ## Commandes
 - `cargo test` (GPU requis)
-- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--souhait voulu|obtenu [--precis]] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
+- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--transparent 1,3] [--souhait voulu|obtenu [--precis]] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
 - `cargo run -p simlicone-cli -- --pour 5 --drain 3 --out out/x` ; `--against out/ref` compare à une coulée de même maille et même volume. `--faces out/ref` compare les faces des essais A et B entre deux finesses.

@@ -46,6 +46,8 @@ cargo run --release -p simlicone
    - **Pinceau** : peindre dans le volume, sur une coupe de côté ou à plat.
    - **Bâtonnet** : tracer un trajet qui étire et marbre les couleurs.
 
+Pour voir l'intérieur du contenant, clique sur **Transparent** à côté d'une ou plusieurs couleurs : l'aperçu les traverse et montre les autres en volume. C'est un simple réglage d'affichage : ni la pièce, ni le projet n'en dépendent.
+
 Ctrl+Z annule, Ctrl+Y rétablit. La liste « Couleurs à préparer » donne le volume et la masse de chaque couleur, retouches comprises. Le volume total est fixé par la pièce et la marge : ce que tu verses est retiré des couches, qui gardent leurs proportions. Dans un ancien projet, les versements marqués d'un astérisque remplacent encore la couleur en place ; le projet garde ainsi son aspect.
 
 ### Partir du résultat souhaité

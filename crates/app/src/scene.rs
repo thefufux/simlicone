@@ -29,6 +29,7 @@ struct ViewUniform {
     grid_origin: [f32; 4],
     grid_dim: [u32; 4],
     cup: [f32; 4],
+    liquid: [f32; 4],
     palette: [[f32; 4]; MAX_COLORS],
 }
 
@@ -169,6 +170,7 @@ pub struct Scene {
     liquid: Option<Arc<Shape>>,
     glass: Option<Arc<Shape>>,
     cup: [f32; 4],
+    level: [f32; 4],
     palette: [[f32; 4]; MAX_COLORS],
 }
 
@@ -253,7 +255,7 @@ impl Scene {
                 primitive: Default::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: egui_wgpu::depth_format_from_bits(DEPTH_BITS, 0).expect("format de profondeur"),
-                    depth_write_enabled: Some(blend.is_none()),
+                    depth_write_enabled: Some(fragment != "glass"),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -275,7 +277,7 @@ impl Scene {
         };
         let pipelines = Arc::new(Pipelines {
             part: pipeline(&pl, "vertex", "part", None),
-            liquid: pipeline(&pl, "vertex", "liquid", None),
+            liquid: pipeline(&pl, "vertex", "liquid", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
             glass: pipeline(&pl, "vertex", "glass", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
             surface: pipeline(&surface_pl, "screen_vertex", "surface", None),
             layout,
@@ -322,6 +324,7 @@ impl Scene {
             surface,
             part: None, liquid: None, glass: None,
             cup: [1.0; 4],
+            level: [1.0, 1.0, 1.0, 0.0],
             palette,
         }
     }
@@ -360,6 +363,7 @@ impl Scene {
     pub fn set_cup(&mut self, c: &Container, level: f64) {
         self.cup[0] = Contents::radius(c) as f32;
         self.cup[1] = c.height as f32;
+        self.level[..3].copy_from_slice(&[c.radius_at(0.0), c.radius_at(level), level.max(1e-3)].map(|v| v as f32));
         self.liquid = self.shape(lathe(&[
             [0.0, 0.0],
             [c.radius_at(0.0), 0.0],
@@ -512,11 +516,14 @@ impl Scene {
         }
     }
 
-    pub fn set_palette(&mut self, colors: impl ExactSizeIterator<Item = [u8; 3]>) {
+    /// Couleurs, et si chacune est transparente dans l'aperçu du contenant.
+    pub fn set_palette(&mut self, colors: impl ExactSizeIterator<Item = ([u8; 3], bool)>) {
         self.cup[2] = colors.len() as f32;
-        for (slot, c) in self.palette.iter_mut().zip(colors) {
+        self.level[3] = 0.0;
+        for (slot, (c, clear)) in self.palette.iter_mut().zip(colors) {
             let [r, g, b] = linear_rgb(c);
-            *slot = [r, g, b, 1.0];
+            *slot = [r, g, b, !clear as u8 as f32];
+            self.level[3] = self.level[3].max(clear as u8 as f32);
         }
     }
 
@@ -567,6 +574,7 @@ impl Scene {
             grid_dim: [d[0], d[1], d[2], self.encode_srgb as u32],
             // Le souhait utilise toute la palette, teinte libre comprise, avec un lissage fixe.
             cup: if slot == WISH { [half, height, MAX_COLORS as f32, 0.7] } else { self.cup },
+            liquid: self.level,
             palette: self.palette,
         };
         self.queue.write_buffer(&self.uniforms[slot], 0, bytemuck::bytes_of(&uniform));

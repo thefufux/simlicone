@@ -131,6 +131,8 @@ pub struct Start {
     pub pitch: Option<f32>,
     pub normal: bool,
     pub demo: Option<Tool>,
+    /// Couleurs transparentes dans l'aperçu du contenant.
+    pub clear: Vec<usize>,
     /// Montre la coulée à cet instant (s) plutôt que la pièce.
     pub film_at: Option<f32>,
     pub film_cup: bool,
@@ -154,7 +156,7 @@ struct Capture {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Result<Self, String> {
-        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish, exact } = start;
+        let Start { model, capture, export, pitch, normal, demo, clear, film_at, film_cup, method, wish, exact } = start;
         let rs = cc.wgpu_render_state.as_ref().ok_or("l'affichage 3D nécessite wgpu")?;
         style(&cc.egui_ctx);
         let mut app = Self {
@@ -209,6 +211,7 @@ impl App {
             app.settings.set_method(method);
             app.refresh_cup();
         }
+        app.editor.set_clear(&clear);
         if let Some(tool) = demo {
             app.editor.tool = tool;
             app.editor.design.edits = demo_edits();
@@ -329,7 +332,7 @@ impl App {
     /// Répercute les couleurs sur le contenant et sur la pièce déjà coulée.
     fn show_design(&mut self, change: Change) {
         if change.palette || change.contents {
-            self.scene.set_palette(self.editor.design.colors.iter().copied());
+            self.scene.set_palette(self.editor.design.colors.iter().enumerate().map(|(i, c)| (*c, self.editor.is_clear(i))));
         }
         if !change.contents {
             return;

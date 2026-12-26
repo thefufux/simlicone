@@ -4,7 +4,8 @@ struct View {
     grid_origin: vec4<f32>,  // mm, w = taille de voxel (0 : pas de résultat)
     grid_dim: vec4<u32>,     // w = 1 si la cible attend du sRGB déjà encodé
     cup: vec4<f32>,          // demi-largeur, hauteur du contenant, nombre de couleurs, lissage
-    palette: array<vec4<f32>, 64>,
+    liquid: vec4<f32>,       // rayon au fond, rayon à la surface, niveau (mm), 1 si une couleur est transparente
+    palette: array<vec4<f32>, 64>, // w = 0 : couleur transparente dans l'aperçu du contenant
 }
 @group(0) @binding(0) var<uniform> V: View;
 @group(0) @binding(1) var<storage, read> starts: array<u32>;
@@ -87,14 +88,62 @@ fn part(v: Vary) -> @location(0) vec4<f32> {
     return shade(c.rgb, v.world, v.normal);
 }
 
-@fragment
-fn liquid(v: Vary) -> @location(0) vec4<f32> {
+fn contents_at(p: vec3<f32>) -> vec4<f32> {
     let dim = vec3<f32>(textureDimensions(contents));
-    // Légèrement sous la surface, pour rester dans le liquide.
-    let p = v.world - 0.3 * normalize(v.normal);
     let t = vec3<f32>((p.xy / V.cup.x + 1.0) * 0.5, p.z / V.cup.y);
     let id = textureLoad(contents, vec3<i32>(clamp(t * dim, vec3<f32>(0.0), dim - 1.0)), 0).r;
-    return shade(V.palette[min(id, 63u)].rgb, v.world, v.normal);
+    return V.palette[min(id, 63u)];
+}
+
+fn in_liquid(p: vec3<f32>) -> bool {
+    return p.z >= 0.0 && p.z <= V.liquid.z && length(p.xy) <= mix(V.liquid.x, V.liquid.y, p.z / V.liquid.z);
+}
+
+// Normale d'une forme intérieure : du plein vers le vide, sur assez de voxels pour effacer les marches.
+fn inner_normal(p: vec3<f32>, to_eye: vec3<f32>) -> vec3<f32> {
+    var sum = 1e-3 * to_eye;
+    for (var i = 0; i < 125; i++) {
+        let o = vec3<f32>(vec3<i32>(i % 5, (i / 5) % 5, i / 25) - 2);
+        let q = p + 0.7 * o;
+        if (in_liquid(q) && contents_at(q).w > 0.0) { sum -= o * exp(-0.25 * dot(o, o)); }
+    }
+    return normalize(sum);
+}
+
+const MARCH = 0.4;  // pas le long du regard (mm)
+const HAZE = 0.003; // teinte d'une couleur transparente, par mm traversé
+const SKIN = 0.10;  // et sur sa face avant, pour garder la forme du silicone
+
+@fragment
+fn liquid(v: Vary) -> @location(0) vec4<f32> {
+    // Légèrement sous la surface, pour rester dans le liquide.
+    let front = contents_at(v.world - 0.3 * normalize(v.normal));
+    let to_eye = normalize(V.eye.xyz - v.world);
+    if (V.liquid.w == 0.0 || front.w > 0.0) { return shade(front.rgb, v.world, v.normal); }
+    // Le regard entre par la face avant ; la face arrière est vue au bout du trajet.
+    if (dot(v.normal, to_eye) <= 0.0) { discard; }
+    // Couleur prémultipliée, de l'avant vers l'arrière.
+    var out = SKIN * shade(front.rgb, v.world, v.normal);
+    for (var i = 1; i < 1500; i++) {
+        let p = v.world - to_eye * MARCH * f32(i);
+        if (!in_liquid(p)) {
+            if (i == 1) { continue; } // facettes du maillage, un peu en dehors du vrai contour
+            break;
+        }
+        let c = contents_at(p);
+        if (c.w > 0.0) {
+            // Affine le point d'entrée entre ce pas et le précédent.
+            var far = MARCH * f32(i); var near = far - MARCH;
+            for (var k = 0; k < 4; k++) {
+                let mid = 0.5 * (near + far);
+                if (contents_at(v.world - to_eye * mid).w > 0.0) { far = mid; } else { near = mid; }
+            }
+            let hit = v.world - to_eye * far;
+            return out + (1.0 - out.a) * shade(c.rgb, hit, inner_normal(hit, to_eye));
+        }
+        out += (1.0 - out.a) * HAZE * MARCH * vec4<f32>(encode(c.rgb), 1.0);
+    }
+    return out;
 }
 
 @fragment

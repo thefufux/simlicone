@@ -16,7 +16,7 @@ Ne saute pas A2 : sans elle, impossible de dire si un écart vient du logiciel o
 
 - **Silicone :** environ 420 g au total (3 × 121 g, plus les pertes de mélange), pour une densité de 1,1. La fiche technique doit donner la viscosité **du mélange** (A + B) et la densité.
 - **Pigments :** blanc et bleu foncé, dosés au même pourcentage, pour garder la même viscosité.
-- **Moule :** une boîte ronde à fond plat et parois droites, de 90 mm de diamètre intérieur et d'au moins 20 mm de haut. Un fond transparent est idéal : tu verras le dessous sans attendre le démoulage.
+- **Moule :** une boîte ronde à fond plat et parois droites, de 90 mm de diamètre intérieur et d'au moins 20 mm de haut. Pour l'imprimer : [disque-90x15-moule.stl](disque-90x15-moule.stl) (cavité de 20 mm, dessous plat). Un fond transparent est idéal : tu verras le dessous sans attendre le démoulage.
 - **Gobelet :** 80 mm de diamètre en haut, 60 mm au fond, 100 mm de haut.
 - **Autres :** balance au gramme, règle, chronomètre ou téléphone pour filmer, support pour poser le poignet, cloison rigide pour l'essai B (carton plastifié découpé au profil du gobelet).
 

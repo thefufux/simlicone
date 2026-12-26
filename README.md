@@ -55,6 +55,9 @@ Au lieu de composer le contenant, tu peux peindre la pièce que tu veux :
 1. Dans l'onglet **Résultat souhaité**, peins la pièce au clic gauche (clic droit pour tourner). Une zone laissée grise est libre : moins tu en demandes, plus la recette a de chances d'être fidèle.
 2. Calcule la coulée si ce n'est pas déjà fait : la recette dépend du trajet du silicone, donc du contenant, du silicone et du versement choisis.
 3. **Trouver la recette** remplace le contenu du contenant par des couches, puis des colonnes et des taches dans l'ordre affiché (volume et position). Ctrl+Z rend l'ancien contenu. Suis les volumes affichés : d'abord les couches, puis chaque versement au point indiqué. La façon dont un versement écarte le reste est un modèle géométrique, pas un calcul d'écoulement : le vrai geste sera moins net.
+   Avant de chercher, choisis le but :
+   - **Recette réalisable** : des couches et quelques versements, que tu peux refaire à la main.
+   - **Au plus précis** : le contenu le plus fidèle au résultat souhaité, calculé point par point. Ses couleurs sont trop emmêlées pour être versées : il montre ce que cette coulée permet au mieux. Pour en voir l'intérieur, ouvre **Pinceau** et déplace la coupe.
 4. Compare avec **Pièce démoulée**. Le logiciel affiche la part de la zone peinte qui a la bonne couleur, au total et par couleur. Ce score suit tes retouches.
 
 Si le score est bas, change le versement (mode, point, durée), recalcule, puis relance la recherche. Les grandes zones sortent bien ; un texte ou un logo précis, en général non. Le dessus de la coulée est la face la moins fiable. Le score vaut pour le calcul, pas pour une vraie coulée.

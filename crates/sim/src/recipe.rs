@@ -4,7 +4,7 @@
 
 use crate::surface::SurfaceMap;
 use rayon::prelude::*;
-use simlicone_core::{Container, Deposit, Edit, Layer, PourShape, Reduced, Wish};
+use simlicone_core::{Container, Deposit, Edit, Layer, PourShape, Reduced, Volume, Wish, reduced_cell as cell};
 use simlicone_geometry::{Mesh, Placement};
 
 /// Points répartis sur la surface de la pièce, dans le repère du moule. Tous ont la même aire.
@@ -247,11 +247,6 @@ const GRID: [usize; 3] = [64, 64, BINS];
 /// Grille plus large, pour comparer vite des milliers de versements.
 const COARSE: [usize; 3] = [20, 20, 40];
 
-fn cell((u, w): Reduced, grid: [usize; 3]) -> usize {
-    let c = [(u[0] + 1.0) * 0.5, (u[1] + 1.0) * 0.5, w];
-    let c = [0, 1, 2].map(|a| ((c[a] * grid[a] as f64) as usize).min(grid[a] - 1));
-    c[0] + grid[0] * (c[1] + grid[1] * c[2])
-}
 
 /// Origines regroupées par case, et leur demande par couleur.
 #[derive(Default)]
@@ -301,10 +296,7 @@ struct Search {
 impl Search {
     fn new(demand: &Demand, container: Container, total: f64) -> Self {
         let colors = demand.colors.len();
-        let fine = Spots::new(colors, GRID, demand.origins.iter().enumerate().map(|(i, o)| {
-            let r = container.radius_at(o[2]).max(o[0].hypot(o[1]));
-            (([o[0] / r, o[1] / r], (container.volume_below(o[2]) / total).min(1.0)), demand.of(i))
-        }));
+        let fine = Spots::new(colors, GRID, demand.origins.iter().enumerate().map(|(i, o)| (reduce(&container, total, *o), demand.of(i))));
         let coarse = Spots::new(colors, COARSE, fine.points.iter().enumerate().map(|(i, p)| (*p, fine.of(i))));
         Self { fine, coarse, colors, container, total }
     }
@@ -575,6 +567,70 @@ pub fn find(map: &SurfaceMap, links: &Links, wished: &[Option<u8>], container: &
     Some(Recipe { layers: layers.collect(), edits: edits.collect() })
 }
 
+fn reduce(container: &Container, total: f64, o: [f64; 3]) -> Reduced {
+    let r = container.radius_at(o[2]).max(o[0].hypot(o[1]));
+    ([o[0] / r, o[1] / r], (container.volume_below(o[2]) / total).min(1.0))
+}
+
+/// Grille du contenu précis, et lissage de la demande (mm). De 0,4 à 4 mm, le résultat jugé sur une
+/// autre maille ne change presque pas (85 à 87 % en moyenne) : on garde le plus fidèle.
+const EXACT: [usize; 3] = [96, 96, 72];
+const SPREAD: f64 = 0.4;
+
+/// Contenu le plus fidèle au résultat souhaité, sans se soucier de pouvoir le verser : chaque
+/// endroit prend la couleur la plus demandée autour de lui. Les endroits que
+/// personne ne demande suivent leurs voisins. `None` dans les mêmes cas que `find`.
+pub fn exact(map: &SurfaceMap, links: &Links, wished: &[Option<u8>], container: &Container, total: f64) -> Option<Volume> {
+    let demand = Demand::new(map, links, wished);
+    if demand.origins.is_empty() {
+        return None;
+    }
+    let level = container.fill_height(total.min(container.volume()))?;
+    let across = 2.0 * container.radius_at(0.5 * level);
+    let size = [across / EXACT[0] as f64, across / EXACT[1] as f64, level / EXACT[2] as f64];
+    let cells: Vec<usize> = demand.origins.iter().map(|o| cell(reduce(container, total, *o), EXACT)).collect();
+    let fields: Vec<Vec<f32>> = (0..demand.colors.len())
+        .into_par_iter()
+        .map(|c| {
+            let mut field = vec![0.0f32; EXACT.iter().product()];
+            cells.iter().enumerate().for_each(|(i, &n)| field[n] += demand.of(i)[c]);
+            let mut sum = vec![0.0f32; field.len()];
+            // De plus en plus large et de moins en moins fort : le voisinage proche décide, le
+            // lointain ne sert que là où il n'y a rien.
+            let mut weight = 1.0;
+            let mut s = SPREAD;
+            loop {
+                let mut wide = field.clone();
+                (0..3).for_each(|a| blur(&mut wide, EXACT, a, s / size[a]));
+                sum.iter_mut().zip(&wide).for_each(|(a, b)| *a += weight * b);
+                if s > 0.5 * across.max(level) {
+                    break sum;
+                }
+                (s, weight) = (2.0 * s, 1e-3 * weight);
+            }
+        })
+        .collect();
+    let ids: Vec<u8> = (0..EXACT.iter().product())
+        .map(|i| demand.colors[(0..fields.len()).max_by(|&a, &b| fields[a][i].total_cmp(&fields[b][i])).unwrap()])
+        .collect();
+    Some(Volume::new(EXACT, &ids))
+}
+
+/// Lissage gaussien le long d'un axe ; `sigma` en cases.
+fn blur(field: &mut [f32], dim: [usize; 3], axis: usize, sigma: f64) {
+    let n = dim[axis];
+    let reach = ((3.0 * sigma).ceil() as usize).min(n - 1);
+    let kernel: Vec<f32> = (0..=reach).map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp() as f32).collect();
+    let step = dim[..axis].iter().product::<usize>();
+    let mut line = vec![0.0f32; n];
+    for start in (0..field.len()).filter(|i| i / step % n == 0) {
+        (0..n).for_each(|i| line[i] = field[start + i * step]);
+        for i in 0..n {
+            field[start + i * step] = (i.saturating_sub(reach)..(i + reach + 1).min(n)).map(|j| line[j] * kernel[i.abs_diff(j)]).sum();
+        }
+    }
+}
+
 /// Couleurs des particules si chaque cube de côté `cell` (mm) du contenant pouvait avoir la sienne :
 /// limite de ce que cette coulée peut donner, pour juger une recette.
 pub fn ideal(map: &SurfaceMap, links: &Links, wished: &[Option<u8>], cell: f64) -> Vec<u32> {
@@ -661,6 +717,25 @@ mod tests {
         let score = links.score(&wished, &map.ids(Builder::default().build(&cup, total, &design)));
         assert!(score.total() > 0.95 && score.balanced() > 0.92, "{score:?}");
         assert!(find(&map, &links, &vec![None; wished.len()], &cup, total, 4).is_none());
+        assert!(exact(&map, &links, &vec![None; wished.len()], &cup, total).is_none());
+    }
+
+    #[test]
+    fn exact_contents_draw_what_no_recipe_can() {
+        let (mesh, map, cup, total) = fake();
+        let samples = Samples::new(&mesh);
+        let links = Links::new(&map, &samples, 0.7);
+        // Damier de 12 mm.
+        let wished: Vec<Option<u8>> = samples.points.iter().map(|[p, _]| Some(((p[0] / 12.0).floor() + (p[1] / 12.0).floor()).rem_euclid(2.0) as u8)).collect();
+        let score = |layers, edits| {
+            let design = Design { colors: vec![[0; 3]; 2], layers, edits, wish: vec![] };
+            links.score(&wished, &map.ids(Builder::default().build(&cup, total, &design))).total()
+        };
+        let volume = exact(&map, &links, &wished, &cup, total).unwrap();
+        let precise = score(vec![Layer { color: 0, parts: 1.0 }], vec![Edit::Exact(std::sync::Arc::new(volume))]);
+        let recipe = find(&map, &links, &wished, &cup, total, 4).unwrap();
+        let recipe = score(recipe.layers, recipe.edits);
+        assert!(precise > 0.93 && precise > recipe + 0.1, "{precise} contre {recipe}");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Description des couleurs du contenant : palette, couches, puis retouches dans l'ordre.
 
-use crate::{Container, Contents};
+use crate::{Container, Contents, Volume};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Couche horizontale. Les parts sont relatives : seul leur rapport compte.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,21 +32,27 @@ pub enum Edit {
     Brush { color: u8, radius: f64, points: Vec<[f64; 3]> },
     /// `depth` : part de la hauteur de silicone atteinte par la pointe (0 à 1).
     Stir { radius: f64, depth: f64, points: Vec<[f64; 2]> },
+    /// Contenu calculé, qui remplace tout ce qui précède. Impossible à verser à la main.
+    Exact(Arc<Volume>),
 }
 
 impl Edit {
     pub fn color(&self) -> Option<u8> {
         match self {
             Edit::Add { color, .. } | Edit::Pour { color, .. } | Edit::Brush { color, .. } => Some(*color),
-            Edit::Stir { .. } => None,
+            Edit::Stir { .. } | Edit::Exact(_) => None,
         }
     }
 
     fn color_mut(&mut self) -> Option<&mut u8> {
         match self {
             Edit::Add { color, .. } | Edit::Pour { color, .. } | Edit::Brush { color, .. } => Some(color),
-            Edit::Stir { .. } => None,
+            Edit::Stir { .. } | Edit::Exact(_) => None,
         }
+    }
+
+    fn uses(&self, color: u8) -> bool {
+        if let Edit::Exact(v) = self { v.uses(color) } else { self.color() == Some(color) }
     }
 }
 
@@ -90,7 +97,7 @@ impl Design {
 
     pub fn uses(&self, color: u8) -> bool {
         self.layers.iter().any(|l| l.color == color)
-            || self.edits.iter().any(|e| e.color() == Some(color))
+            || self.edits.iter().any(|e| e.uses(color))
             || self.wish.iter().any(|w| w.color() == Some(color))
     }
 
@@ -108,6 +115,7 @@ impl Design {
                     Edit::Add { at, volume, .. } | Edit::Pour { at, volume, .. } => finite(at) && volume.is_finite() && *volume > 0.0,
                     Edit::Brush { radius, points, .. } => *radius > 0.0 && radius.is_finite() && points.iter().all(|p| finite(p)),
                     Edit::Stir { radius, depth, points } => *radius > 0.0 && finite(&[*radius, *depth]) && points.iter().all(|p| finite(p)),
+                    Edit::Exact(v) => v.is_valid(self.colors.len()),
                 }
         });
         let wish = self.wish.iter().all(|w| {
@@ -129,6 +137,11 @@ impl Design {
             return;
         }
         self.colors.remove(color as usize);
+        for edit in &mut self.edits {
+            if let Edit::Exact(v) = edit {
+                Arc::make_mut(v).colors_mut().filter(|c| **c > color).for_each(|c| *c -= 1);
+            }
+        }
         let used = self.layers.iter_mut().map(|l| &mut l.color).chain(self.edits.iter_mut().filter_map(Edit::color_mut));
         let used = used.chain(self.wish.iter_mut().filter_map(Wish::color_mut));
         used.filter(|c| **c > color).for_each(|c| *c -= 1);
@@ -227,6 +240,32 @@ mod tests {
         d.remove_color(1);
         assert_eq!((d.wish[0].color(), d.wish[1].color(), d.validate()), (Some(2), None, Ok(())));
         d.wish[0] = Wish::Fill { color: 3 };
+        assert!(d.validate().is_err());
+    }
+
+    #[test]
+    fn exact_contents_fill_the_cup_and_can_be_edited() {
+        let cup = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
+        let total = 150_000.0;
+        let mut d = design();
+        d.colors.push([9; 3]);
+        // Quatre quarts : moitié gauche ou droite, bas ou haut du volume.
+        let dim = [16, 16, 10];
+        let ids: Vec<u8> = (0..2560).map(|i| if (i % 16 < 8) == (i / 256 < 5) { 3 } else { 2 }).collect();
+        d.edits.push(Edit::Exact(Arc::new(Volume::new(dim, &ids))));
+        assert!(d.uses(3) && d.validate() == Ok(()));
+        let c = Builder::default().build(&cup, total, &d).clone();
+        let half = cup.fill_height(0.5 * total).unwrap();
+        let at = [[-29.0, 0.0, 0.5], [29.0, 0.0, 0.5], [-10.0, 0.0, half - 0.6], [-10.0, 0.0, half + 0.6], [39.0, 0.0, c.level()]];
+        assert_eq!(at.map(|p| c.id_at(p)), [3, 2, 3, 2, 3]);
+        assert!((c.volumes(4, total)[3] / total - 0.5).abs() < 0.01);
+        // Verser dessus l'écarte, sans en perdre.
+        d.edits.push(Edit::Add { color: 0, at: [0.0; 2], volume: 30_000.0, shape: PourShape::Column });
+        let v = Builder::default().build(&cup, total, &d).volumes(4, total);
+        assert!((v[0] / 30_000.0 - 1.0).abs() < 0.02 && (v[3] / v[2] - 1.0).abs() < 0.03, "{v:?}");
+        d.remove_color(1);
+        assert!(d.uses(2) && !d.uses(3) && d.validate() == Ok(()));
+        d.colors.pop();
         assert!(d.validate().is_err());
     }
 

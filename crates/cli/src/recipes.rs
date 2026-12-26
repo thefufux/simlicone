@@ -71,9 +71,17 @@ pub fn run(cast: &Cast, judge: Option<&Cast>, pours: usize) -> Result<(), String
         let Some(r) = recipe::find(&cast.map, &cast.links, wished, &CUP, cast.total, pours) else { continue };
         let spent = clock.elapsed().as_secs_f64();
         let best = cast.links.score(wished, &recipe::ideal(&cast.map, &cast.links, wished, 4.0));
+
         // Les points de surface ne dépendent que de la pièce : le même souhait sert aux deux coulées.
         let other = judge.map_or(String::new(), |j| show(&j.score(wished, &r.layers, &r.edits)));
         println!("{name:18} {:>12} {:>12} {other:>12} {spent:>5.1} s", show(&cast.score(wished, &r.layers, &r.edits)), show(&best));
+        let clock = Instant::now();
+        if let Some(v) = recipe::exact(&cast.map, &cast.links, wished, &CUP, cast.total) {
+            let spent = clock.elapsed().as_secs_f64();
+            let edits = [Edit::Exact(std::sync::Arc::new(v))];
+            let other = judge.map_or(String::new(), |j| show(&j.score(wished, &r.layers, &edits)));
+            println!("{:18} {:>12} {:>12} {other:>12} {spent:>5.1} s", "    au plus précis", show(&cast.score(wished, &r.layers, &edits)), "");
+        }
         let layers: Vec<String> = r.layers.iter().map(|l| format!("{}x{:.1}", l.color, l.parts)).collect();
         println!("    couches {}", layers.join(" "));
         for e in &r.edits {

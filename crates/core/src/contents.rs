@@ -1,6 +1,6 @@
 //! Couleurs présentes dans le contenant avant la coulée, sous forme de volume.
 
-use crate::{Container, Deposit, Edit, Layer, PourShape, layer_volumes};
+use crate::{Container, Deposit, Edit, Layer, PourShape, Volume, layer_volumes, reduced_cell};
 use rayon::prelude::*;
 
 const DIM: [usize; 3] = [128, 128, 256];
@@ -155,7 +155,24 @@ impl Contents {
             Edit::Pour { color, at, volume, shape } => self.pour(*color, *at, *volume, *shape),
             Edit::Brush { color, radius, points } => self.brush(*color, *radius, points),
             Edit::Stir { radius, depth, points } => self.stir(*radius, *depth, points),
+            Edit::Exact(volume) => self.fill(volume),
         }
+    }
+
+    fn fill(&mut self, volume: &Volume) {
+        let ids = volume.ids();
+        let (c, d, r, level) = (self.container, self.cell(), Self::radius(&self.container), self.level);
+        let full = c.volume_below(level).max(1e-9);
+        self.ids.par_chunks_mut(SLICE).enumerate().for_each(|(k, slice)| {
+            let z = ((k as f64 + 0.5) * d[2]).min(level);
+            let (wall, w) = (c.radius_at(z), c.volume_below(z) / full);
+            for (n, id) in slice.iter_mut().enumerate() {
+                let p = [(n % DIM[0]) as f64, (n / DIM[0]) as f64];
+                let p = [(p[0] + 0.5) * d[0] - r, (p[1] + 0.5) * d[1] - r];
+                let far = wall.max(p[0].hypot(p[1]));
+                *id = ids[reduced_cell((p.map(|v| v / far), w), volume.dim)];
+            }
+        });
     }
 
     fn add(&mut self, color: u8, at: [f64; 2], volume: f64, shape: PourShape) {

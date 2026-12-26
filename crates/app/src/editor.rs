@@ -2,7 +2,8 @@
 
 use crate::app::{WARN, muted, section};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
-use simlicone_core::{Builder, Container, Contents, Deposit, Design, Edit, Layer, PourShape, Silicone, added, layer_volumes, squeeze};
+use simlicone_core::{Builder, Container, Contents, Deposit, Design, Edit, Layer, PourShape, Silicone, Volume, added, layer_volumes, squeeze};
+use std::sync::Arc;
 use simlicone_sim::recipe::Recipe;
 use std::time::{Duration, Instant};
 
@@ -177,6 +178,17 @@ impl Editor {
         self.rebuild();
     }
 
+    /// Remplace le contenu par un volume calculé. Les couches sont gardées, pour y revenir en
+    /// retirant ce volume.
+    pub fn adopt_exact(&mut self, volume: Volume) {
+        self.design.edits = vec![Edit::Exact(Arc::new(volume))];
+        self.rebuild();
+    }
+
+    fn is_exact(&self) -> bool {
+        self.design.edits.iter().any(|e| matches!(e, Edit::Exact(_)))
+    }
+
     /// Couleur choisie pour les outils.
     pub fn color(&self) -> (u8, Color32) {
         (self.color, self.rgb(self.color))
@@ -329,6 +341,12 @@ impl Editor {
     }
 
     fn layers_ui(&mut self, ui: &mut egui::Ui) {
+        if self.is_exact() {
+            ui.label("Contenu « au plus précis », calculé point par point : il ne peut pas être versé à la main.");
+            ui.label(muted("Pour voir l'intérieur, ouvre Pinceau et déplace la coupe. Retire le contenu calculé pour retrouver tes couches.".into()));
+            self.edits_ui(ui);
+            return;
+        }
         ui.label(muted("De la dernière versée, en haut, à la première, au fond.".into()));
         let scale = squeeze(&self.design.edits, self.total);
         let volumes = layer_volumes(&self.design.layers, self.total - scale * added(&self.design.edits));
@@ -380,11 +398,13 @@ impl Editor {
         if self.design.edits.is_empty() {
             return;
         }
-        section(ui, "Puis, dans l'ordre");
+        let exact = self.is_exact();
+        section(ui, if exact { "Dans l'ordre" } else { "Puis, dans l'ordre" });
         let scale = squeeze(&self.design.edits, self.total);
         let poured = scale * added(&self.design.edits);
         if poured > 0.0 {
-            ui.label(muted(format!("{:.0} ml de couches, puis {:.0} ml versés dessus.", (self.total - poured) / 1e3, poured / 1e3)));
+            let base = if exact { "calculés" } else { "de couches" };
+            ui.label(muted(format!("{:.0} ml {base}, puis {:.0} ml versés dessus.", (self.total - poured) / 1e3, poured / 1e3)));
         }
         if scale < 1.0 {
             ui.label(RichText::new("Trop de versements pour ce volume : ils sont réduits d'autant.").color(WARN));
@@ -414,6 +434,10 @@ impl Editor {
                     Edit::Stir { radius, .. } => {
                         ui.label("Bâtonnet");
                         ui.label(muted(format!("{:.0} mm", radius * 2.0)));
+                    }
+                    Edit::Exact(_) => {
+                        ui.label("Contenu calculé");
+                        ui.label("");
                     }
                 }
                 if ui.add(egui::Button::new("×").small()).on_hover_text("Retirer").clicked() {
@@ -539,7 +563,7 @@ impl Editor {
         let last = match &live.edit {
             Edit::Brush { points, .. } => points.last().copied(),
             Edit::Stir { points, .. } => points.last().map(|q| [q[0], q[1], p[2]]),
-            Edit::Add { .. } | Edit::Pour { .. } => None,
+            Edit::Add { .. } | Edit::Pour { .. } | Edit::Exact(_) => None,
         };
         let moved = last.is_some_and(|q| (0..3).map(|a| (p[a] - q[a]).powi(2)).sum::<f64>() > 0.25);
         if moved {
@@ -547,7 +571,7 @@ impl Editor {
             match &mut live.edit {
                 Edit::Brush { points, .. } => points.push(p),
                 Edit::Stir { points, .. } => points.push([p[0], p[1]]),
-                Edit::Add { .. } | Edit::Pour { .. } => {}
+                Edit::Add { .. } | Edit::Pour { .. } | Edit::Exact(_) => {}
             }
             self.texture_plane = None;
         }
@@ -794,6 +818,26 @@ mod tests {
         assert!(b.editor.design.wish.is_empty() && b.editor.design.layers == before.layers);
         b.key(Key::Z);
         assert!(b.editor.design.wish.is_empty());
+    }
+
+    #[test]
+    fn exact_contents_can_be_painted_undone_and_removed() {
+        let mut b = Bench::new(Tool::Brush);
+        let before = b.editor.design.clone();
+        b.editor.adopt_exact(Volume::new([1, 1, 2], &[3, 1]));
+        b.frame(vec![]);
+        let ids = |b: &Bench| [1.0, b.editor.contents.level() - 1.0].map(|z| b.editor.contents.id_at([0.0, 0.0, z]));
+        assert_eq!(ids(&b), [3, 1]);
+        b.editor.side_view = false;
+        b.editor.slice = 0.0;
+        b.editor.color = 2;
+        b.frame(vec![]);
+        b.drag(&[[0.0, 0.0]]);
+        assert_eq!((b.editor.design.edits.len(), ids(&b)), (2, [2, 1]));
+        b.key(Key::Z);
+        assert_eq!(ids(&b), [3, 1]);
+        b.key(Key::Z);
+        assert!(b.editor.design == before && ids(&b) == [0, 3]);
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn main() -> eframe::Result {
     let mut film_cup = true;
     let mut method = None;
     let mut wish = None;
+    let mut exact = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
@@ -46,6 +47,7 @@ fn main() -> eframe::Result {
                 })
             }
             Some("--normale") => normal = true,
+            Some("--precis") => exact = true,
             Some("--souhait") => wish = args.next().map(|v| if v == "voulu" { app::View::Wish } else { app::View::Part }),
             Some("--outil") => {
                 demo = args.next().and_then(|v| match v.to_str()? {
@@ -67,5 +69,5 @@ fn main() -> eframe::Result {
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()
     };
-    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish })?))))
+    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish, exact })?))))
 }

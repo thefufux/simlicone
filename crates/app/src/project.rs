@@ -12,8 +12,18 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 
 pub const EXTENSION: &str = "simlicone";
-/// 2 : versements qui s'ajoutent (`Edit::Add`). Un projet sans eux reste en version 1, lisible partout.
-const VERSION: u32 = 2;
+/// 2 : versements qui s'ajoutent (`Edit::Add`). 3 : contenu calculé (`Edit::Exact`). Un projet est
+/// écrit dans la plus ancienne version qui suffit, pour rester lisible partout.
+const VERSION: u32 = 3;
+
+fn version_for(design: &Design) -> u32 {
+    let needed = design.edits.iter().map(|e| match e {
+        Edit::Exact(_) => 3,
+        Edit::Add { .. } => 2,
+        _ => 1,
+    });
+    needed.max().unwrap_or(1)
+}
 /// Garde-fou contre un fichier abîmé qui annoncerait une taille absurde.
 const MAX_ENTRY: u64 = 1 << 30;
 
@@ -172,7 +182,7 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Res
 impl Project<'_> {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let head = Head {
-            version: if self.design.edits.iter().any(|e| matches!(e, Edit::Add { .. })) { VERSION } else { 1 },
+            version: version_for(self.design),
             piece: self.name.into(),
             settings: self.settings.clone(),
             design: self.design.clone(),
@@ -186,7 +196,9 @@ impl Project<'_> {
                 dx: o.map.dx,
             }),
         };
-        let json = serde_json::to_vec_pretty(&head).map_err(|e| e.to_string())?;
+        // Un contenu calculé compte des milliers de nombres : pas une ligne pour chacun.
+        let json = if head.version < 3 { serde_json::to_vec_pretty(&head) } else { serde_json::to_vec(&head) };
+        let json = json.map_err(|e| e.to_string())?;
         write_atomic(path, |file| {
             let mut zip = zip::ZipWriter::new(file);
             let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -284,7 +296,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use simlicone_core::{Layer, PourShape, Wish};
+    use simlicone_core::{Layer, PourShape, Volume, Wish};
     use std::path::PathBuf;
 
     pub fn folder(name: &str) -> PathBuf {
@@ -316,6 +328,7 @@ pub mod tests {
                 Edit::Pour { color: 0, at: [0.1, 0.2], volume: 1234.5, shape: PourShape::Puddle },
                 Edit::Add { color: 1, at: [-0.1, 1.0 / 7.0], volume: 5000.5, shape: PourShape::Column },
                 Edit::Stir { radius: 3.0, depth: 0.9, points: vec![[0.0, 0.1], [2.0 / 3.0, 5.0]] },
+                Edit::Exact(std::sync::Arc::new(Volume::new([2, 1, 3], &[0, 1, 1, 0, 0, 0]))),
             ],
             wish: vec![
                 Wish::Fill { color: 0 },
@@ -367,6 +380,16 @@ pub mod tests {
             s.set_method(method);
             assert_eq!(s.validate(), Ok(()));
         }
+    }
+
+    #[test]
+    fn projects_use_the_oldest_version_that_fits() {
+        let mut d = design();
+        assert_eq!(version_for(&d), 3);
+        d.edits.pop();
+        assert_eq!(version_for(&d), 2);
+        d.edits.remove(1);
+        assert_eq!(version_for(&d), 1);
     }
 
     #[test]

@@ -4,9 +4,11 @@
 mod contents;
 mod deposit;
 mod design;
+mod volume;
 
 pub use contents::Contents;
 pub use deposit::{Deposit, Reduced};
+pub use volume::{Volume, reduced_cell};
 pub use design::{Builder, Design, Edit, Layer, PourShape, Wish, added, layer_volumes, squeeze};
 
 use serde::{Deserialize, Serialize};

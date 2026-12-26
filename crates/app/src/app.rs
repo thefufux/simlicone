@@ -1,7 +1,7 @@
 //! État et interface.
 
 use crate::export;
-use crate::job::{Job, Search};
+use crate::job::{Found, Goal, Job, Search};
 use crate::presets::{self, Presets};
 use crate::project::{self, HOLE, pour_times, Outcome, Project, Quality, Settings};
 use crate::editor::{Change, Editor, Tool};
@@ -69,6 +69,8 @@ pub struct App {
     score: Option<Score>,
     search: Option<Search>,
     max_pours: usize,
+    /// Chercher le contenu le plus fidèle au lieu d'une recette réalisable.
+    exact: bool,
     settings: Settings,
     presets: Presets,
     editor: Editor,
@@ -135,6 +137,8 @@ pub struct Start {
     pub method: Option<Method>,
     /// Peint un résultat souhaité d'exemple, cherche sa recette, puis montre cette vue.
     pub wish: Option<View>,
+    /// Cherche le contenu le plus fidèle plutôt qu'une recette.
+    pub exact: bool,
 }
 
 /// Essai automatique : calcule en brouillon, enregistre une image de la fenêtre et quitte.
@@ -150,7 +154,7 @@ struct Capture {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Result<Self, String> {
-        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish } = start;
+        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish, exact } = start;
         let rs = cc.wgpu_render_state.as_ref().ok_or("l'affichage 3D nécessite wgpu")?;
         style(&cc.egui_ctx);
         let mut app = Self {
@@ -162,6 +166,7 @@ impl App {
             score: None,
             search: None,
             max_pours: 4,
+            exact,
             settings: Settings {
                 up: Up::ZPlus,
                 container: Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 },
@@ -384,8 +389,9 @@ impl App {
         self.sync_wish();
         let (Some(links), Some(o)) = (self.links(), &self.outcome) else { return };
         let ctx = ctx.clone();
+        let goal = if self.exact { Goal::Exact } else { Goal::Recipe(self.max_pours) };
         self.error = None;
-        self.search = Some(Search::start(o, links, self.painter.wished().to_vec(), &self.editor.design, self.max_pours, move || ctx.request_repaint()));
+        self.search = Some(Search::start(o, links, self.painter.wished().to_vec(), &self.editor.design, goal, move || ctx.request_repaint()));
     }
 
     fn poll_search(&mut self) {
@@ -396,11 +402,20 @@ impl App {
             return;
         }
         match result {
-            Ok(recipe) => {
-                self.editor.adopt(recipe);
+            Ok(found) => {
+                let text = match found {
+                    Found::Recipe(recipe) => {
+                        self.editor.adopt(recipe);
+                        "Recette placée dans le contenant (Ctrl+Z pour revenir)"
+                    }
+                    Found::Exact(volume) => {
+                        self.editor.adopt_exact(volume);
+                        "Contenu calculé placé dans le contenant (Ctrl+Z pour revenir)"
+                    }
+                };
                 self.show_design(Change { palette: true, contents: true });
                 self.view = View::Part;
-                self.notice = Some(("Recette placée dans le contenant (Ctrl+Z pour revenir)".into(), Instant::now()));
+                self.notice = Some((text.into(), Instant::now()));
             }
             Err(e) => self.error = Some(e),
         }
@@ -787,14 +802,19 @@ impl App {
         self.score_ui(ui);
         let top = self.painter.top_share() > 0.5;
         let rows = if ui.available_width() < 600.0 { 2.0 } else { 1.0 };
-        let size = ui.available_size() - egui::vec2(0.0, 38.0 * rows + if top { 26.0 * rows } else { 0.0 });
+        let size = ui.available_size() - egui::vec2(0.0, 28.0 + 38.0 * rows + if top { 26.0 * rows } else { 0.0 });
         self.viewport(ui, size, Subject::Wish);
         if top {
-            ui.label(RichText::new("Tu peins surtout le dessus : c'est la face la moins fiable du calcul, la recette y est indicative.").color(WARN));
+            ui.label(RichText::new("Tu peins surtout le dessus : c'est la face la moins fiable du calcul, le contenu trouvé y est indicatif.").color(WARN));
         }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.exact, false, "Recette réalisable").on_hover_text("Des couches, puis des colonnes et des taches : tu peux la verser à la main.");
+            ui.selectable_value(&mut self.exact, true, "Au plus précis")
+                .on_hover_text("Le contenu le plus fidèle au résultat souhaité. Ses couleurs sont trop emmêlées pour être versées à la main.");
+        });
         ui.horizontal_wrapped(|ui| {
             let blocker = self.search_blocker();
-            let button = egui::Button::new(RichText::new("Trouver la recette").strong().color(Color32::from_rgb(24, 20, 18))).fill(ACCENT);
+            let button = egui::Button::new(RichText::new(if self.exact { "Trouver le contenu" } else { "Trouver la recette" }).strong().color(Color32::from_rgb(24, 20, 18))).fill(ACCENT);
             let response = ui.add_enabled(blocker.is_none() && self.search.is_none(), button);
             if response.on_hover_text("Remplace les couches et les retouches du contenant. Ctrl+Z les rend.").clicked() {
                 self.start_search(ui.ctx());
@@ -804,8 +824,12 @@ impl App {
                 ui.label(muted("Recherche…".into()));
                 return;
             }
-            ui.add(egui::DragValue::new(&mut self.max_pours).range(0..=8).speed(0.05));
-            ui.label("versements au plus").on_hover_text("Colonnes et taches, en plus des couches. Moins il y en a, plus la recette est facile à réaliser.");
+            if self.exact {
+                ui.label(muted("Impossible à verser à la main.".into()));
+            } else {
+                ui.add(egui::DragValue::new(&mut self.max_pours).range(0..=8).speed(0.05));
+                ui.label("versements au plus").on_hover_text("Colonnes et taches, en plus des couches. Moins il y en a, plus la recette est facile à réaliser.");
+            }
             if let Some(text) = blocker {
                 ui.label(RichText::new(text).color(WARN));
             }
@@ -1021,7 +1045,10 @@ impl App {
             c.wish = None;
             self.view = view;
             if let Some(s) = &self.score {
-                println!("recette : {:.0} % de la zone peinte, {:?} {:?}", s.total() * 100.0, self.editor.design.layers, self.editor.design.edits);
+                println!("contenu trouvé : {:.0} % de la zone peinte", s.total() * 100.0);
+                if !self.exact {
+                    println!("recette : {:?} {:?}", self.editor.design.layers, self.editor.design.edits);
+                }
             }
             ctx.request_repaint();
             return;

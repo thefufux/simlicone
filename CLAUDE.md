@@ -29,13 +29,14 @@ La couleur n'influence pas l'écoulement : on simule une fois, chaque particule 
 - `Design.wish` est dans le repère du fichier de la pièce (`Placement` fait le passage au moule) ; il ne change jamais `Contents`. Une nouvelle pièce l'efface, historique compris.
 - La recherche et `Contents::add` utilisent le même `Deposit`. Le score affiché vient du vrai `Contents`, pas de la note.
 - `Pour.share` (`recipe.rs`) est la part du silicone présent une fois versé : verser ensuite réduit son volume sans déformer le reste. `COARSE` sert à trier les versements, `GRID` à noter : sans la première, une recherche prend jusqu'à 44 s au lieu de 5.
+- « Au plus précis » (`exact`) : chaque case prend la couleur la plus demandée autour d'elle ; le résultat est un `Edit::Exact`, grille en coordonnées réduites qui remplace tout ce qui précède, sur lequel on peut encore verser, peindre ou touiller. Mesuré comme ci-dessous : 94 à 100 % sur sa maille, 55 à 98 % sur l'autre (disque dessus le plus bas). `SPREAD` de 0,4 à 4 mm n'y change presque rien.
 - Poids d'une couleur : aire^-0,75 au total. À 0,5, une petite tache est ignorée ; à 1, le fond se dégrade.
 - L'aperçu affiche les points de surface comme des particules, par `pattern` ; la teinte libre est la dernière de la palette.
 - Mesuré (exemple, incliné, recette trouvée en Normale puis jugée en Fine) : moitiés 88 à 93 %, tache dessous 89 %, disque dessous 84 %, disque dessus 62 %. Avec les anciens versements, qui remplaçaient la couleur, les moitiés montaient à 95 %, mais la recette n'était pas versable. Sur sa propre maille, une recette obtient 80 à 96 % : ce chiffre seul est flatteur. Retourné, Brouillon et Normale ne s'accordent pas (53 % sur deux moitiés en x).
 - Mesurer : `--out` une fois par maille, puis `--recette dossier --note autre --dx-note maille`, sans refaire la coulée.
 
 ## Projets et exports
-- `project.rs` (`app`) : `.simlicone` = zip (JSON + tableaux binaires). Tout champ ajouté au JSON doit garder les anciens fichiers lisibles (`serde(default)`) ou augmenter `VERSION`. Un projet sans `Edit::Add` reste écrit en version 1. `load` valide tout ce qu'il lit.
+- `project.rs` (`app`) : `.simlicone` = zip (JSON + tableaux binaires). Tout champ ajouté au JSON doit garder les anciens fichiers lisibles (`serde(default)`) ou augmenter `VERSION`. `version_for` écrit la plus ancienne version qui suffit : un nouvel `Edit` doit y figurer. `load` valide tout ce qu'il lit.
 - `export.rs` : maillage affiné puis coloré par `SurfaceMap::color`.
 - L'état « modifié » vient de la comparaison avec `Saved` : y ajouter tout nouveau réglage enregistré.
 
@@ -70,5 +71,5 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 
 ## Commandes
 - `cargo test` (GPU requis)
-- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--souhait voulu|obtenu] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
+- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--souhait voulu|obtenu [--precis]] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
 - `cargo run -p simlicone-cli -- --pour 5 --drain 3 --out out/x` ; `--against out/ref` compare à une coulée de même maille et même volume. `--faces out/ref` compare les faces des essais A et B entre deux finesses.

@@ -1,5 +1,7 @@
 # Simlicone
 
+[!WARNING] This application is entirely vibecoded
+
 ## Description
 
 Simlicone est un logiciel permettant de simuler les possibles résultats de motifs suite à une coulée.

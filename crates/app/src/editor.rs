@@ -3,6 +3,7 @@
 use crate::app::{WARN, muted, section};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use simlicone_core::{Builder, Container, Contents, Design, Edit, Layer, PourShape, Silicone, layer_volumes};
+use simlicone_sim::recipe::Recipe;
 use std::time::{Duration, Instant};
 
 /// Couleurs proposées, dans l'ordre d'ajout.
@@ -95,6 +96,7 @@ impl Editor {
             colors: SWATCHES[..4].to_vec(),
             layers: (0..4).map(|color| Layer { color, parts: 1.0 }).collect(),
             edits: vec![],
+            wish: vec![],
         };
         let mut builder = Builder::default();
         let contents = builder.build(&container, total, &design).clone();
@@ -154,6 +156,43 @@ impl Editor {
         self.cursor = 0;
         self.design = design;
         self.rebuild();
+    }
+
+    /// Une autre pièce : l'ancien résultat souhaité n'a plus de sens, même en annulant.
+    pub fn forget_wish(&mut self) {
+        self.design.wish.clear();
+        self.history.iter_mut().for_each(|d| d.wish.clear());
+        // Les pas qui ne touchaient que le souhait n'ont plus d'effet.
+        for i in (1..self.history.len()).rev() {
+            if self.history[i] == self.history[i - 1] {
+                self.history.remove(i);
+                self.cursor -= (self.cursor >= i) as usize;
+            }
+        }
+    }
+
+    /// Remplace le contenu par une recette trouvée ; un seul pas d'historique.
+    pub fn adopt(&mut self, recipe: Recipe) {
+        (self.design.layers, self.design.edits) = (recipe.layers, recipe.edits);
+        self.rebuild();
+    }
+
+    /// Couleur choisie pour les outils.
+    pub fn color(&self) -> (u8, Color32) {
+        (self.color, self.rgb(self.color))
+    }
+
+    /// Choix de la couleur par pastilles ; `true` au clic.
+    pub fn swatches(&mut self, ui: &mut egui::Ui, active: bool) -> bool {
+        let mut picked = false;
+        for c in 0..self.design.colors.len() as u8 {
+            let ring = if active && c == self.color { Stroke::new(2.0, Color32::WHITE) } else { Stroke::new(1.0, Color32::from_gray(70)) };
+            if ui.add(egui::Button::new("").fill(self.rgb(c)).stroke(ring).min_size(egui::Vec2::splat(20.0))).clicked() {
+                self.color = c;
+                picked = true;
+            }
+        }
+        picked
     }
 
     fn rebuild(&mut self) {
@@ -332,8 +371,45 @@ impl Editor {
             None => {}
         }
         self.design.layers = layers;
-        if !self.design.edits.is_empty() {
-            ui.label(muted("Les retouches restent appliquées par-dessus les couches.".into()));
+        self.edits_ui(ui);
+    }
+
+    /// Retouches dans l'ordre où les faire, pour pouvoir les reproduire au gobelet.
+    fn edits_ui(&mut self, ui: &mut egui::Ui) {
+        if self.design.edits.is_empty() {
+            return;
+        }
+        section(ui, "Puis, dans l'ordre");
+        ui.label(muted(format!("Chaque dépôt remplace la couleur en place : le total reste de {:.0} ml.", self.total / 1e3)));
+        let mut remove = None;
+        egui::Grid::new("retouches").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+            for (i, edit) in self.design.edits.iter().enumerate() {
+                let fill = edit.color().map_or(Color32::TRANSPARENT, |c| self.rgb(c));
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 18.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 4.0, fill);
+                match edit {
+                    Edit::Pour { at, volume, shape, .. } => {
+                        ui.label(format!("{} {:.1} ml", if *shape == PourShape::Column { "Colonne" } else { "Tache" }, volume / 1e3));
+                        ui.label(muted(format!("x {:.0}, y {:.0} mm", at[0], at[1])))
+                            .on_hover_text("Depuis le centre, vu de dessus : x vers la droite, côté bord verseur ; y vers le haut. L'onglet Verser montre cette vue.");
+                    }
+                    Edit::Brush { radius, .. } => {
+                        ui.label("Pinceau");
+                        ui.label(muted(format!("{:.0} mm", radius * 2.0)));
+                    }
+                    Edit::Stir { radius, .. } => {
+                        ui.label("Bâtonnet");
+                        ui.label(muted(format!("{:.0} mm", radius * 2.0)));
+                    }
+                }
+                if ui.add(egui::Button::new("×").small()).on_hover_text("Retirer").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            self.design.edits.remove(i);
         }
     }
 
@@ -526,6 +602,7 @@ fn slider(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::Rang
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, vec2};
+    use simlicone_core::Wish;
 
     const SILICONE: Silicone = Silicone { viscosity_cps: 5000.0, density_g_cm3: 1.1 };
 
@@ -664,6 +741,26 @@ mod tests {
         // Un clic sans mouvement ne compte pas.
         b.drag(&[[0.0, 0.0]]);
         assert_eq!((b.editor.design.edits.len(), b.editor.history.len()), (2, 3));
+    }
+
+    #[test]
+    fn a_recipe_is_one_step_and_a_new_part_forgets_the_wish() {
+        let mut b = Bench::new(Tool::Layers);
+        b.editor.design.wish.push(Wish::Fill { color: 1 });
+        assert_eq!(b.frame(vec![]), Change::default(), "le souhait ne change pas le contenu");
+        let before = b.editor.design.clone();
+        let edits = vec![Edit::Pour { color: 2, at: [0.0; 2], volume: 9000.0, shape: PourShape::Column }];
+        b.editor.adopt(Recipe { layers: vec![Layer { color: 1, parts: 10.0 }], edits });
+        assert_eq!(b.editor.contents().id_at([0.0, 0.0, 5.0]), 2);
+        b.frame(vec![]);
+        b.key(Key::Z);
+        assert!(b.editor.design == before && b.editor.contents().id_at([0.0, 0.0, 5.0]) == 0);
+        b.key(Key::Y);
+        b.editor.forget_wish();
+        b.key(Key::Z);
+        assert!(b.editor.design.wish.is_empty() && b.editor.design.layers == before.layers);
+        b.key(Key::Z);
+        assert!(b.editor.design.wish.is_empty());
     }
 
     #[test]

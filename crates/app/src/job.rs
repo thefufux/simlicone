@@ -1,8 +1,9 @@
 //! Calcul de la coulée en arrière-plan.
 
-use crate::project::Balance;
+use crate::project::{Balance, Outcome};
+use simlicone_core::{Design, Wish};
 use simlicone_geometry::Mold;
-use simlicone_sim::{Gpu, film::Film, pour, surface::SurfaceMap};
+use simlicone_sim::{Gpu, film::Film, pour, recipe::{self, Links, Recipe}, surface::SurfaceMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -11,6 +12,35 @@ pub struct Finished {
     pub map: SurfaceMap,
     pub balance: Balance,
     pub film: Option<Film>,
+}
+
+/// Recherche d'une recette, sans refaire la coulée.
+pub struct Search {
+    receiver: mpsc::Receiver<Option<Recipe>>,
+    /// Ce que la recherche a pris pour but : une réponse à un autre souhait est à jeter.
+    pub wish: Vec<Wish>,
+    pub colors: usize,
+}
+
+impl Search {
+    pub fn start(outcome: &Outcome, links: Arc<Links>, wished: Vec<Option<u8>>, design: &Design, pours: usize, wake: impl Fn() + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let (map, container, total) = (outcome.map.clone(), outcome.settings.container, outcome.contents_total);
+        std::thread::spawn(move || {
+            let _ = sender.send(recipe::find(&map, &links, &wished, &container, total, pours));
+            wake();
+        });
+        Self { receiver, wish: design.wish.clone(), colors: design.colors.len() }
+    }
+
+    pub fn poll(&self) -> Option<Result<Recipe, String>> {
+        match self.receiver.try_recv() {
+            Ok(Some(r)) => Some(Ok(r)),
+            Ok(None) => Some(Err("aucun silicone n'atteint la zone peinte".into())),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("la recherche s'est arrêtée de façon inattendue".into())),
+        }
+    }
 }
 
 pub struct Job {

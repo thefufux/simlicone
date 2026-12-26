@@ -1,15 +1,16 @@
 //! État et interface.
 
 use crate::export;
-use crate::job::Job;
+use crate::job::{Job, Search};
 use crate::presets::{self, Presets};
 use crate::project::{self, HOLE, pour_times, Outcome, Project, Quality, Settings};
 use crate::editor::{Change, Editor, Tool};
 use crate::scene::{Orbit, Scene, Subject};
+use crate::wish::Painter;
 use eframe::egui::{self, Color32, RichText};
-use simlicone_core::{Builder, Container, Design, Edit, Method, PourShape, Silicone};
+use simlicone_core::{Builder, Container, Design, Edit, Method, PourShape, Silicone, Wish};
 use simlicone_geometry::{Mesh, Mold, Up};
-use simlicone_sim::{film::Film, pour::PourConfig, surface::SMOOTHING};
+use simlicone_sim::{film::Film, pour::PourConfig, recipe::{Links, Score}, surface::SMOOTHING};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -48,8 +49,26 @@ struct Part {
     size: [f64; 3],
 }
 
+/// Ce que montre le panneau central.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Part,
+    Film,
+    Wish,
+}
+
 pub struct App {
     scene: Scene,
+    view: View,
+    painter: Painter,
+    /// Liens entre la surface et les particules du résultat, pour ce lissage.
+    links: Option<(f64, Arc<Links>)>,
+    /// Couleur de chaque particule du résultat.
+    ids: Vec<u32>,
+    /// Ressemblance du résultat au souhait.
+    score: Option<Score>,
+    search: Option<Search>,
+    max_pours: usize,
     settings: Settings,
     presets: Presets,
     editor: Editor,
@@ -82,7 +101,6 @@ pub struct App {
 
 /// Lecture du film de la coulée.
 struct Player {
-    open: bool,
     playing: bool,
     /// Montre aussi le gobelet.
     cup: bool,
@@ -115,23 +133,35 @@ pub struct Start {
     pub film_at: Option<f32>,
     pub film_cup: bool,
     pub method: Option<Method>,
+    /// Peint un résultat souhaité d'exemple, cherche sa recette, puis montre cette vue.
+    pub wish: Option<View>,
 }
 
 /// Essai automatique : calcule en brouillon, enregistre une image de la fenêtre et quitte.
 struct Capture {
     path: PathBuf,
     export: Option<PathBuf>,
+    /// Vue à montrer une fois la recette trouvée.
+    wish: Option<View>,
+    searched: bool,
     frames: u32,
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Result<Self, String> {
-        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method } = start;
+        let Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish } = start;
         let rs = cc.wgpu_render_state.as_ref().ok_or("l'affichage 3D nécessite wgpu")?;
         style(&cc.egui_ctx);
         let mut app = Self {
             scene: Scene::new(rs),
+            view: if film_at.is_some() { View::Film } else { View::Part },
+            painter: Painter::default(),
+            links: None,
+            ids: vec![],
+            score: None,
+            search: None,
+            max_pours: 4,
             settings: Settings {
                 up: Up::ZPlus,
                 container: Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 },
@@ -151,12 +181,12 @@ impl App {
             mold: None,
             job: None,
             film: None,
-            player: Player { open: film_at.is_some(), playing: false, cup: film_cup, time: film_at.unwrap_or(0.0) },
+            player: Player { playing: false, cup: film_cup, time: film_at.unwrap_or(0.0) },
             outcome: None,
             error: None,
             cameras: [Orbit::new(pitch.unwrap_or(0.55)), Orbit::new(0.35)],
             smoothing: SMOOTHING,
-            capture: capture.map(|path| Capture { path, export, frames: 0, shot: Default::default() }),
+            capture: capture.map(|path| Capture { path, export, wish, searched: false, frames: 0, shot: Default::default() }),
             path: None,
             saved: None,
             piece: 0,
@@ -177,6 +207,11 @@ impl App {
         if let Some(tool) = demo {
             app.editor.tool = tool;
             app.editor.design.edits = demo_edits();
+        }
+        if wish.is_some()
+            && let Some(part) = &app.part
+        {
+            app.editor.design.wish = demo_wish(&part.mesh, app.settings.up);
         }
         // Un projet déjà calculé s'affiche tel quel.
         if app.capture.is_some() && app.outcome.is_none() {
@@ -229,6 +264,7 @@ impl App {
         self.path = None;
         self.settings.up = best_up(&mesh);
         self.settings.target = None;
+        self.editor.forget_wish();
         self.place(name, mesh);
     }
 
@@ -243,6 +279,7 @@ impl App {
     fn rebuild_mold(&mut self) {
         self.stop();
         self.outcome = None;
+        (self.links, self.score, self.search) = (None, None, None);
         self.set_film(None);
         let Some(part) = &mut self.part else { return };
         let mesh = part.mesh.oriented(self.settings.up);
@@ -250,6 +287,10 @@ impl App {
         part.size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         self.mold = Some(Mold::from_mesh(&mesh, self.settings.quality.dx(part.volume.max(1.0))).map(Arc::new));
         self.scene.set_part(Some(&mesh));
+        self.painter.set_piece(&part.mesh, self.settings.up);
+        if let Some(samples) = self.painter.samples() {
+            self.scene.set_wish(&samples.map);
+        }
         self.refresh_cup();
     }
 
@@ -293,11 +334,75 @@ impl App {
         // Le résultat garde le contenant avec lequel il a été calculé.
         let same = o.settings.container == self.settings.container && o.contents_total == self.editor.total();
         let contents = if same { self.editor.contents() } else { self.result_builder.build(&o.settings.container, o.contents_total, &self.editor.design) };
-        self.scene.set_ids(&o.map.ids(contents));
+        self.ids = o.map.ids(contents);
+        self.scene.set_ids(&self.ids);
         if let Some(film) = &self.film {
             let ids: Vec<u32> = film.origins.iter().map(|o| contents.id_at(o.map(|v| v as f64)) as u32).collect();
             let landed: Vec<u32> = film.from.iter().map(|&i| ids[i as usize]).collect();
             self.scene.set_film_ids([&ids, &landed]);
+        }
+        self.refresh_score();
+    }
+
+    fn links(&mut self) -> Option<Arc<Links>> {
+        let (o, samples) = (self.outcome.as_ref()?, self.painter.samples()?);
+        if self.links.as_ref().is_none_or(|l| l.0 != self.smoothing) {
+            self.links = Some((self.smoothing, Arc::new(Links::new(&o.map, samples, self.smoothing))));
+        }
+        self.links.as_ref().map(|l| l.1.clone())
+    }
+
+    fn refresh_score(&mut self) {
+        self.score = None;
+        if self.painter.wished().iter().any(|w| w.is_some())
+            && let Some(links) = self.links()
+        {
+            self.score = Some(links.score(self.painter.wished(), &self.ids));
+        }
+    }
+
+    /// Répercute le résultat souhaité, y compris après une annulation.
+    fn sync_wish(&mut self) {
+        if self.painter.sync(&self.editor.design.wish) {
+            self.scene.set_wished(self.painter.wished());
+            self.refresh_score();
+        }
+    }
+
+    /// Ce qui empêche de chercher une recette.
+    fn search_blocker(&self) -> Option<&'static str> {
+        match &self.outcome {
+            _ if self.editor.design.wish.is_empty() => Some("Peins d'abord le résultat souhaité sur la pièce."),
+            _ if self.job.is_some() => Some("Attends la fin du calcul de la coulée."),
+            None => Some("Calcule d'abord la coulée : la recette dépend du trajet du silicone."),
+            Some(o) if o.settings != self.settings => Some("Les réglages ont changé : recalcule d'abord la coulée."),
+            _ => None,
+        }
+    }
+
+    fn start_search(&mut self, ctx: &egui::Context) {
+        self.sync_wish();
+        let (Some(links), Some(o)) = (self.links(), &self.outcome) else { return };
+        let ctx = ctx.clone();
+        self.error = None;
+        self.search = Some(Search::start(o, links, self.painter.wished().to_vec(), &self.editor.design, self.max_pours, move || ctx.request_repaint()));
+    }
+
+    fn poll_search(&mut self) {
+        let Some(result) = self.search.as_ref().and_then(|s| s.poll()) else { return };
+        let search = self.search.take().unwrap();
+        if search.wish != self.editor.design.wish || search.colors != self.editor.design.colors.len() {
+            self.error = Some("Le résultat souhaité a changé pendant la recherche : relance-la.".into());
+            return;
+        }
+        match result {
+            Ok(recipe) => {
+                self.editor.adopt(recipe);
+                self.show_design(Change { palette: true, contents: true });
+                self.view = View::Part;
+                self.notice = Some(("Recette placée dans le contenant (Ctrl+Z pour revenir)".into(), Instant::now()));
+            }
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -342,6 +447,7 @@ impl App {
                 self.scene.set_result(&done.map, &vec![0; done.map.origins.len()]);
                 self.set_film(done.film);
                 self.piece += 1;
+                self.links = None;
                 self.outcome = Some(Outcome { map: done.map, balance: done.balance, settings, contents_total });
                 self.show_design(Change { palette: true, contents: true });
             }
@@ -558,19 +664,31 @@ impl App {
     fn viewport(&mut self, ui: &mut egui::Ui, size: egui::Vec2, subject: Subject) -> egui::Rect {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
         let camera = &mut self.cameras[(subject == Subject::Cup) as usize];
-        camera.interact(&response, ui);
+        camera.interact(&response, ui, subject == Subject::Wish);
         ui.painter().rect_filled(rect, 6.0, Color32::from_rgb(38, 40, 45));
         self.scene.paint(ui, rect, subject, camera);
+        if subject == Subject::Wish {
+            let strokes = self.painter.paint(ui, rect, &response, camera, self.scene.part_frame(), self.editor.color());
+            if !strokes.is_empty() {
+                self.editor.design.wish.extend(strokes);
+                // L'éditeur enregistre l'annulation à l'image suivante.
+                ui.ctx().request_repaint();
+            }
+            self.sync_wish();
+        }
         rect
     }
 
     fn result_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if self.film.is_none() && self.view == View::Film && self.job.is_none() {
+                self.view = View::Part;
+            }
+            ui.selectable_value(&mut self.view, View::Wish, RichText::new("Résultat souhaité").heading())
+                .on_hover_text("Peins la pièce que tu veux : le logiciel cherche quoi verser.");
+            ui.selectable_value(&mut self.view, View::Part, RichText::new("Pièce démoulée").heading());
             if self.film.is_some() {
-                ui.selectable_value(&mut self.player.open, false, RichText::new("Pièce démoulée").heading());
-                ui.selectable_value(&mut self.player.open, true, RichText::new("Coulée").heading());
-            } else {
-                ui.heading(RichText::new("Pièce démoulée").strong());
+                ui.selectable_value(&mut self.view, View::Film, RichText::new("Coulée").heading());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for (label, pitch) in [("Dessous", -1.35), ("Côté", 0.05), ("Dessus", 1.35)] {
@@ -580,6 +698,10 @@ impl App {
                 }
             });
         });
+        if self.view == View::Wish {
+            self.wish_view(ui);
+            return;
+        }
         let text = match &self.outcome {
             Some(o) => {
                 let d = &o.balance;
@@ -592,10 +714,11 @@ impl App {
             None => "Lance le calcul pour voir le motif. Les couleurs se modifieront ensuite en direct.".into(),
         };
         ui.label(muted(text));
+        self.score_ui(ui);
         let size = ui.available_size() - egui::vec2(0.0, 30.0);
         self.scene.set_smoothing(self.smoothing);
         self.aspect = (size.x / size.y.max(1.0)).clamp(0.3, 3.5);
-        if self.player.open && self.film.is_some() {
+        if self.view == View::Film && self.film.is_some() {
             self.film_view(ui, size);
             return;
         }
@@ -604,6 +727,66 @@ impl App {
             ui.label("Lissage des veines");
             ui.add(egui::Slider::new(&mut self.smoothing, 0.3..=1.5).show_value(false))
                 .on_hover_text("Efface le grain plus fin que la maille du calcul. Sans effet sur la coulée.");
+        });
+    }
+
+    fn score_ui(&self, ui: &mut egui::Ui) {
+        let Some(score) = &self.score else { return };
+        ui.horizontal(|ui| {
+            ui.label(format!("{:.0} % de la zone peinte a la bonne couleur.", score.total() * 100.0));
+            if score.colors.len() > 1 {
+                for &(c, right, all) in &score.colors {
+                    let [r, g, b] = self.editor.design.colors.get(c as usize).copied().unwrap_or_default();
+                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 3.0, Color32::from_rgb(r, g, b));
+                    ui.label(muted(format!("{:.0} %", right as f64 / all.max(1) as f64 * 100.0)));
+                }
+            }
+        });
+    }
+
+    fn wish_view(&mut self, ui: &mut egui::Ui) {
+        ui.label(muted("Clic gauche : peindre. Clic droit : tourner. Une zone grise est libre.".into()));
+        ui.horizontal(|ui| {
+            if self.editor.swatches(ui, !self.painter.erase) {
+                self.painter.erase = false;
+            }
+            ui.selectable_value(&mut self.painter.erase, true, "Gomme").on_hover_text("Rend la zone libre");
+            ui.separator();
+            ui.add(egui::Slider::new(&mut self.painter.diameter, 2.0..=60.0).max_decimals(0).suffix(" mm")).on_hover_text("Diamètre du pinceau");
+            ui.separator();
+            if ui.button("Tout remplir").on_hover_text("De la couleur choisie").clicked() {
+                self.editor.design.wish = vec![Wish::Fill { color: self.editor.color().0 }];
+                self.painter.erase = false;
+            }
+            if ui.add_enabled(!self.editor.design.wish.is_empty(), egui::Button::new("Tout effacer")).clicked() {
+                self.editor.design.wish.clear();
+            }
+        });
+        self.score_ui(ui);
+        let top = self.painter.top_share() > 0.5;
+        let size = ui.available_size() - egui::vec2(0.0, if top { 64.0 } else { 38.0 });
+        self.viewport(ui, size, Subject::Wish);
+        if top {
+            ui.label(RichText::new("Tu peins surtout le dessus : c'est la face la moins fiable du calcul, la recette y est indicative.").color(WARN));
+        }
+        ui.horizontal(|ui| {
+            let blocker = self.search_blocker();
+            let button = egui::Button::new(RichText::new("Trouver la recette").strong().color(Color32::from_rgb(24, 20, 18))).fill(ACCENT);
+            let response = ui.add_enabled(blocker.is_none() && self.search.is_none(), button);
+            if response.on_hover_text("Remplace les couches et les retouches du contenant. Ctrl+Z les rend.").clicked() {
+                self.start_search(ui.ctx());
+            }
+            if self.search.is_some() {
+                ui.spinner();
+                ui.label(muted("Recherche…".into()));
+                return;
+            }
+            ui.add(egui::DragValue::new(&mut self.max_pours).range(0..=8).speed(0.05));
+            ui.label("versements au plus").on_hover_text("Colonnes et taches, en plus des couches. Moins il y en a, plus la recette est facile à réaliser.");
+            if let Some(text) = blocker {
+                ui.label(RichText::new(text).color(WARN));
+            }
         });
     }
 
@@ -805,9 +988,23 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if self.job.is_some() {
+        if self.job.is_some() || self.search.is_some() {
             return;
         }
+        if let Some(view) = c.wish {
+            if !std::mem::replace(&mut c.searched, true) {
+                self.start_search(ctx);
+                return;
+            }
+            c.wish = None;
+            self.view = view;
+            if let Some(s) = &self.score {
+                println!("recette : {:.0} % de la zone peinte, {:?} {:?}", s.total() * 100.0, self.editor.design.layers, self.editor.design.edits);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let c = self.capture.as_mut().unwrap();
         if c.frames == 0 {
             if let Some(e) = &self.error {
                 eprintln!("échec : {e}");
@@ -846,6 +1043,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.poll();
+        self.poll_search();
         let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         let ctx = ui.ctx().clone();
         if let Some(path) = dropped {
@@ -879,6 +1077,7 @@ impl eframe::App for App {
             ui.add_space(8.0);
             self.cup_panel(ui);
         });
+        self.sync_wish();
         egui::CentralPanel::default().show(ui, |ui| self.result_panel(ui));
         self.run_capture(&ui.ctx().clone());
     }
@@ -896,6 +1095,18 @@ fn demo_edits() -> Vec<Edit> {
         Edit::Pour { color: 0, at: [-14.0, -6.0], volume: 8_000.0, shape: PourShape::Puddle },
         Edit::Brush { color: 1, radius: 4.0, points: vec![[-20.0, 0.0, 15.0], [20.0, 0.0, 28.0]] },
         Edit::Stir { radius: 3.0, depth: 0.9, points: zigzag },
+    ]
+}
+
+/// Résultat souhaité d'exemple pour `--souhait` : une grande tache sur la moitié du dessous et des flancs.
+fn demo_wish(mesh: &Mesh, up: Up) -> Vec<Wish> {
+    let place = mesh.placement(up);
+    let (_, hi) = mesh.oriented(up).bounds();
+    let touch = |p, n| [place.to_file(p), place.turn_to_file(n)];
+    vec![
+        Wish::Fill { color: 1 },
+        Wish::Stroke { color: Some(2), radius: 0.45 * hi[1], points: vec![touch([0.0, 0.5 * hi[1], 0.0], [0.0, 0.0, -1.0])] },
+        Wish::Stroke { color: Some(2), radius: 0.45 * hi[1], points: vec![touch([0.0, hi[1], 0.4 * hi[2]], [0.0, 1.0, 0.0])] },
     ]
 }
 

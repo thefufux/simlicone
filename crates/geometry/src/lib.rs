@@ -3,7 +3,7 @@
 mod mesh;
 mod mold;
 
-pub use mesh::{Mesh, Up};
+pub use mesh::{Mesh, Placement, Up};
 pub use mold::Mold;
 
 use simlicone_core::Container;

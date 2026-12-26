@@ -45,19 +45,49 @@ impl Edit {
     }
 }
 
+/// Couleur voulue sur la pièce, dans le repère de son fichier (mm). Le dernier geste l'emporte.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Wish {
+    /// Toute la pièce.
+    Fill { color: u8 },
+    /// Passage du pinceau : points de la surface et leur normale. `None` rend la zone libre.
+    Stroke { color: Option<u8>, radius: f64, points: Vec<[[f64; 3]; 2]> },
+}
+
+impl Wish {
+    pub fn color(&self) -> Option<u8> {
+        match self {
+            Wish::Fill { color } => Some(*color),
+            Wish::Stroke { color, .. } => *color,
+        }
+    }
+
+    fn color_mut(&mut self) -> Option<&mut u8> {
+        match self {
+            Wish::Fill { color } => Some(color),
+            Wish::Stroke { color, .. } => color.as_mut(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Design {
     pub colors: Vec<[u8; 3]>,
     /// De la première versée (au fond) à la dernière.
     pub layers: Vec<Layer>,
     pub edits: Vec<Edit>,
+    /// Résultat souhaité sur la pièce ; sans effet sur le contenu.
+    #[serde(default)]
+    pub wish: Vec<Wish>,
 }
 
 impl Design {
     pub const MAX_COLORS: usize = 24;
 
     pub fn uses(&self, color: u8) -> bool {
-        self.layers.iter().any(|l| l.color == color) || self.edits.iter().any(|e| e.color() == Some(color))
+        self.layers.iter().any(|l| l.color == color)
+            || self.edits.iter().any(|e| e.color() == Some(color))
+            || self.wish.iter().any(|w| w.color() == Some(color))
     }
 
     /// Vérifie une description venue d'un fichier.
@@ -76,6 +106,16 @@ impl Design {
                     Edit::Stir { radius, depth, points } => *radius > 0.0 && finite(&[*radius, *depth]) && points.iter().all(|p| finite(p)),
                 }
         });
+        let wish = self.wish.iter().all(|w| {
+            w.color().is_none_or(known)
+                && match w {
+                    Wish::Fill { .. } => true,
+                    Wish::Stroke { radius, points, .. } => *radius > 0.0 && radius.is_finite() && points.iter().flatten().all(|p| finite(p)),
+                }
+        });
+        if !wish {
+            return Err("résultat souhaité invalide".into());
+        }
         if layers && edits { Ok(()) } else { Err("couches ou retouches invalides".into()) }
     }
 
@@ -86,6 +126,7 @@ impl Design {
         }
         self.colors.remove(color as usize);
         let used = self.layers.iter_mut().map(|l| &mut l.color).chain(self.edits.iter_mut().filter_map(Edit::color_mut));
+        let used = used.chain(self.wish.iter_mut().filter_map(Wish::color_mut));
         used.filter(|c| **c > color).for_each(|c| *c -= 1);
     }
 }
@@ -141,6 +182,7 @@ mod tests {
             colors: vec![[0; 3]; 3],
             layers: vec![Layer { color: 0, parts: 1.0 }, Layer { color: 2, parts: 1.0 }],
             edits: vec![],
+            wish: vec![],
         }
     }
 
@@ -152,6 +194,19 @@ mod tests {
         assert_eq!(d.colors.len(), 3, "couleur utilisée conservée");
         d.remove_color(1);
         assert_eq!((d.colors.len(), d.layers[1].color, d.edits[0].color()), (2, 1, Some(1)));
+    }
+
+    #[test]
+    fn wished_colors_are_kept_and_renumbered() {
+        let mut d = design();
+        d.colors.push([9; 3]);
+        d.wish = vec![Wish::Fill { color: 3 }, Wish::Stroke { color: None, radius: 1.0, points: vec![] }];
+        d.remove_color(3);
+        assert_eq!(d.colors.len(), 4, "couleur souhaitée conservée");
+        d.remove_color(1);
+        assert_eq!((d.wish[0].color(), d.wish[1].color(), d.validate()), (Some(2), None, Ok(())));
+        d.wish[0] = Wish::Fill { color: 3 };
+        assert!(d.validate().is_err());
     }
 
     #[test]

@@ -45,8 +45,10 @@ impl Orbit {
         Self { yaw: -0.6, pitch, zoom: 1.0 }
     }
 
-    pub fn interact(&mut self, response: &egui::Response, ui: &egui::Ui) {
-        if response.dragged() {
+    /// `painting` : le clic gauche est pris par le pinceau, les autres font tourner.
+    pub fn interact(&mut self, response: &egui::Response, ui: &egui::Ui, painting: bool) {
+        let turning = if painting { response.dragged() && !ui.input(|i| i.pointer.primary_down()) } else { response.dragged() };
+        if turning {
             let d = response.drag_delta();
             self.yaw -= d.x * 0.01;
             self.pitch = (self.pitch + d.y * 0.01).clamp(-1.55, 1.55);
@@ -55,6 +57,11 @@ impl Orbit {
             let scroll = ui.input(|i| i.smooth_scroll_delta().y);
             self.zoom = (self.zoom * (-scroll * 0.002).exp()).clamp(0.25, 4.0);
         }
+    }
+
+    /// Œil et rayons de l'image qui cadre la sphère donnée.
+    pub fn eye(&self, center: Vec3, radius: f32, aspect: f32) -> Eye {
+        self.matrices(center, radius, aspect.max(0.05)).1
     }
 
     fn matrices(&self, center: Vec3, radius: f32, aspect: f32) -> (Mat4, Eye) {
@@ -137,6 +144,8 @@ struct FilmScene {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
     Part,
+    /// Pièce aux couleurs souhaitées.
+    Wish,
     Cup,
     /// Coulée, à l'instant donné à `show_film`.
     Film,
@@ -148,12 +157,14 @@ pub struct Scene {
     format: wgpu::TextureFormat,
     encode_srgb: bool,
     pipelines: Arc<Pipelines>,
-    uniforms: [wgpu::Buffer; 3],
-    groups: [wgpu::BindGroup; 3],
+    uniforms: [wgpu::Buffer; 4],
+    groups: [wgpu::BindGroup; 4],
     contents: wgpu::Texture,
     film: Option<FilmScene>,
     surface: Surface,
     result: ResultBuffers,
+    /// Points de la surface et leur couleur souhaitée.
+    wish: ResultBuffers,
     part: Option<Arc<Shape>>,
     liquid: Option<Arc<Shape>>,
     glass: Option<Arc<Shape>>,
@@ -165,6 +176,11 @@ fn linear(c: u8) -> f32 {
     let x = c as f32 / 255.0;
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
 }
+
+/// Place, dans la palette, de la teinte des zones laissées libres.
+const FREE: usize = MAX_COLORS - 1;
+/// Uniforme et groupe du résultat souhaité.
+const WISH: usize = 3;
 
 pub fn linear_rgb(c: [u8; 3]) -> [f32; 3] {
     c.map(linear)
@@ -273,8 +289,8 @@ impl Scene {
                 mapped_at_creation: false,
             })
         };
-        // Pièce, contenant, export d'image.
-        let uniforms = [uniform(), uniform(), uniform()];
+        // Pièce, contenant, export d'image, résultat souhaité.
+        let uniforms = [uniform(), uniform(), uniform(), uniform()];
         let [w, h, d] = Contents::DIM.map(|n| n as u32);
         let contents = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("contenu du gobelet"),
@@ -287,23 +303,26 @@ impl Scene {
             view_formats: &[],
         });
         let queue = rs.queue.clone();
-        let result = ResultBuffers {
+        let empty = || ResultBuffers {
             starts: storage(&device, &queue, &[0u32; 4]),
             positions: storage(&device, &queue, &[[0.0f32; 4]]),
             ids: storage(&device, &queue, &[0u32; 4]),
             origin: [0.0; 4],
             dim: [0; 3],
         };
-        let groups = groups(&device, &pipelines.layout, &uniforms, &result, &contents);
+        let (result, wish) = (empty(), empty());
+        let groups = groups(&device, &pipelines.layout, &uniforms, [&result, &wish], &contents);
+        let mut palette = [[0.5; 4]; MAX_COLORS];
+        palette[FREE] = [0.36, 0.37, 0.39, 1.0];
         Self {
             format: rs.target_format,
             encode_srgb: !rs.target_format.is_srgb(),
-            device, queue, pipelines, uniforms, groups, contents, result,
+            device, queue, pipelines, uniforms, groups, contents, result, wish,
             film: None,
             surface,
             part: None, liquid: None, glass: None,
             cup: [1.0; 4],
-            palette: [[0.5; 4]; MAX_COLORS],
+            palette,
         }
     }
 
@@ -361,16 +380,40 @@ impl Scene {
     }
 
     pub fn set_result(&mut self, map: &SurfaceMap, ids: &[u32]) {
+        self.result = self.buffers(map, ids);
+        self.regroup();
+    }
+
+    /// Charge les points de la surface d'une nouvelle pièce.
+    pub fn set_wish(&mut self, map: &SurfaceMap) {
+        self.wish = self.buffers(map, &vec![FREE as u32; map.positions.len()]);
+        self.regroup();
+    }
+
+    pub fn set_wished(&mut self, wished: &[Option<u8>]) {
+        let ids: Vec<u32> = wished.iter().map(|w| w.map_or(FREE as u32, u32::from)).collect();
+        self.queue.write_buffer(&self.wish.ids, 0, bytemuck::cast_slice(&ids));
+    }
+
+    /// Sphère qui cadre la pièce.
+    pub fn part_frame(&self) -> (Vec3, f32) {
+        self.part.as_ref().map_or((Vec3::ZERO, 1.0), |p| (p.center, p.radius))
+    }
+
+    fn regroup(&mut self) {
+        self.groups = groups(&self.device, &self.pipelines.layout, &self.uniforms, [&self.result, &self.wish], &self.contents);
+    }
+
+    fn buffers(&self, map: &SurfaceMap, ids: &[u32]) -> ResultBuffers {
         let positions: Vec<[f32; 4]> = map.positions.iter().map(|p| [p[0], p[1], p[2], 0.0]).collect();
         let o = map.origin;
-        self.result = ResultBuffers {
+        ResultBuffers {
             starts: storage(&self.device, &self.queue, &map.starts),
             positions: storage(&self.device, &self.queue, &positions),
             ids: storage(&self.device, &self.queue, ids),
             origin: [o[0] as f32, o[1] as f32, o[2] as f32, map.dx as f32],
             dim: map.dim.map(|n| n as u32),
-        };
-        self.groups = groups(&self.device, &self.pipelines.layout, &self.uniforms, &self.result, &self.contents);
+        }
     }
 
     /// Met à jour l'origine colorée des particules, sans toucher à la coulée.
@@ -485,7 +528,7 @@ impl Scene {
     /// Dessine un sujet dans `rect`, vu par `camera`.
     pub fn paint(&mut self, ui: &egui::Ui, rect: egui::Rect, subject: Subject, camera: &Orbit) {
         let shapes = match subject {
-            Subject::Part => vec![(Material::Part, self.part.clone())],
+            Subject::Part | Subject::Wish => vec![(Material::Part, self.part.clone())],
             // Le moule apparaît comme du verre autour des billes.
             Subject::Film => vec![(Material::Glass, self.part.clone()), (Material::Glass, self.film.as_ref().and_then(|f| f.glass.clone()))],
             Subject::Cup => vec![(Material::Liquid, self.liquid.clone()), (Material::Glass, self.glass.clone())],
@@ -498,7 +541,11 @@ impl Scene {
             _ => (last.center, last.radius),
         };
         let aspect = rect.width() / rect.height().max(1.0);
-        let slot = (subject == Subject::Cup) as usize;
+        let slot = match subject {
+            Subject::Part | Subject::Film => 0,
+            Subject::Cup => 1,
+            Subject::Wish => WISH,
+        };
         let eye = self.set_view(slot, frame, camera, aspect);
         // Sans gobelet affiché, sa piste n'a rien à dessiner.
         let balls: Option<(Balls, f32)> = film.map(|f| (f.tracks.iter().skip(f.glass.is_none() as usize).map(|t| (t.group.clone(), t.count)).collect(), f.dx));
@@ -510,13 +557,16 @@ impl Scene {
 
     fn set_view(&self, slot: usize, (center, radius): (Vec3, f32), camera: &Orbit, aspect: f32) -> Eye {
         let (view_proj, eye) = camera.matrices(center, radius, aspect.max(0.05));
-        let d = self.result.dim;
+        let source = if slot == WISH { &self.wish } else { &self.result };
+        let [half, height, _, _] = self.cup;
+        let d = source.dim;
         let uniform = ViewUniform {
             view_proj,
             eye: [eye.position.x, eye.position.y, eye.position.z, 1.0],
-            grid_origin: self.result.origin,
+            grid_origin: source.origin,
             grid_dim: [d[0], d[1], d[2], self.encode_srgb as u32],
-            cup: self.cup,
+            // Le souhait utilise toute la palette, teinte libre comprise, avec un lissage fixe.
+            cup: if slot == WISH { [half, height, MAX_COLORS as f32, 0.7] } else { self.cup },
             palette: self.palette,
         };
         self.queue.write_buffer(&self.uniforms[slot], 0, bytemuck::bytes_of(&uniform));
@@ -617,12 +667,13 @@ fn storage<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) -> wg
 fn groups(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    uniforms: &[wgpu::Buffer; 3],
-    r: &ResultBuffers,
+    uniforms: &[wgpu::Buffer; 4],
+    [result, wish]: [&ResultBuffers; 2],
     contents: &wgpu::Texture,
-) -> [wgpu::BindGroup; 3] {
+) -> [wgpu::BindGroup; 4] {
     let view = contents.create_view(&Default::default());
-    [0, 1, 2].map(|i| {
+    [0, 1, 2, WISH].map(|i| {
+        let r = if i == WISH { wish } else { result };
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scène"),

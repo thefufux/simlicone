@@ -66,8 +66,22 @@ impl SurfaceMap {
     /// grain plus fin que la maille disparaît et les frontières restent nettes. On ne
     /// moyenne jamais les origines. Même calcul que `pattern` dans `scene.wgsl`.
     pub fn color(&self, p: [f64; 3], ids: &[u32], palette: &[[f32; 3]], smoothing: f64) -> Option<[f32; 3]> {
-        let base = [0, 1, 2].map(|a| ((p[a] - self.origin[a]) / self.dx).floor() as i64);
         let (mut votes, mut weight) = (vec![0.0f64; palette.len()], 0.0);
+        self.voters(p, smoothing, |t, w| {
+            votes[ids[t] as usize] += w;
+            weight += w;
+        });
+        if weight < 1e-12 {
+            return None;
+        }
+        votes.iter_mut().for_each(|v| *v = (*v / weight).powi(3));
+        let total: f64 = votes.iter().sum();
+        Some([0, 1, 2].map(|a| votes.iter().zip(palette).map(|(v, c)| (v / total) as f32 * c[a]).sum()))
+    }
+
+    /// Particules qui votent pour la couleur en `p`, avec leur poids.
+    pub fn voters(&self, p: [f64; 3], smoothing: f64, mut vote: impl FnMut(usize, f64)) {
+        let base = [0, 1, 2].map(|a| ((p[a] - self.origin[a]) / self.dx).floor() as i64);
         for n in 0..27 {
             let c = [base[0] + n % 3 - 1, base[1] + n / 3 % 3 - 1, base[2] + n / 9 - 1];
             if (0..3).any(|a| c[a] < 0 || c[a] >= self.dim[a] as i64) {
@@ -76,17 +90,9 @@ impl SurfaceMap {
             let i = c[0] as usize + self.dim[0] * (c[1] as usize + self.dim[1] * c[2] as usize);
             for t in self.starts[i] as usize..self.starts[i + 1] as usize {
                 let d2 = (0..3).map(|a| (self.positions[t][a] as f64 - p[a]).powi(2)).sum::<f64>() / (self.dx * self.dx);
-                let w = (-d2 / (smoothing * smoothing)).exp();
-                votes[ids[t] as usize] += w;
-                weight += w;
+                vote(t, (-d2 / (smoothing * smoothing)).exp());
             }
         }
-        if weight < 1e-12 {
-            return None;
-        }
-        votes.iter_mut().for_each(|v| *v = (*v / weight).powi(3));
-        let total: f64 = votes.iter().sum();
-        Some([0, 1, 2].map(|a| votes.iter().zip(palette).map(|(v, c)| (v / total) as f32 * c[a]).sum()))
     }
 }
 

@@ -3,6 +3,7 @@
 //!                  [--mode incline|retourne|trou]
 //!                  [--outil couches|verser|pinceau|batonnet]
 //!                  [--animation secondes [--sans-gobelet]]   montre la coulée à cet instant
+//!                  [--souhait voulu|obtenu]   peint un exemple, cherche la recette et montre l'un ou l'autre
 //!                  [--export base]]   écrit base.png, base.ply, base.obj et base.simlicone
 
 mod app;
@@ -13,6 +14,7 @@ mod presets;
 mod project;
 mod scene;
 mod surface;
+mod wish;
 
 use eframe::{egui, egui_wgpu};
 use simlicone_core::Method;
@@ -26,6 +28,7 @@ fn main() -> eframe::Result {
     let mut film_at = None;
     let mut film_cup = true;
     let mut method = None;
+    let mut wish = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
@@ -43,6 +46,7 @@ fn main() -> eframe::Result {
                 })
             }
             Some("--normale") => normal = true,
+            Some("--souhait") => wish = args.next().map(|v| if v == "voulu" { app::View::Wish } else { app::View::Part }),
             Some("--outil") => {
                 demo = args.next().and_then(|v| match v.to_str()? {
                     "couches" => Some(editor::Tool::Layers),
@@ -63,5 +67,5 @@ fn main() -> eframe::Result {
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()
     };
-    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method })?))))
+    eframe::run_native("Simlicone", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, app::Start { model, capture, export, pitch, normal, demo, film_at, film_cup, method, wish })?))))
 }

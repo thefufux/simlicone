@@ -283,7 +283,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use simlicone_core::{Edit, Layer, PourShape};
+    use simlicone_core::{Edit, Layer, PourShape, Wish};
     use std::path::PathBuf;
 
     pub fn folder(name: &str) -> PathBuf {
@@ -314,6 +314,11 @@ pub mod tests {
             edits: vec![
                 Edit::Pour { color: 0, at: [0.1, 0.2], volume: 1234.5, shape: PourShape::Puddle },
                 Edit::Stir { radius: 3.0, depth: 0.9, points: vec![[0.0, 0.1], [2.0 / 3.0, 5.0]] },
+            ],
+            wish: vec![
+                Wish::Fill { color: 0 },
+                Wish::Stroke { color: Some(1), radius: 4.5, points: vec![[[1.0 / 3.0, 2.0, 3.0], [0.0, 0.6, 0.8]]] },
+                Wish::Stroke { color: None, radius: 1.5, points: vec![] },
             ],
         }
     }
@@ -360,6 +365,12 @@ pub mod tests {
             s.set_method(method);
             assert_eq!(s.validate(), Ok(()));
         }
+    }
+
+    #[test]
+    fn designs_from_before_the_wish_still_load() {
+        let d: Design = serde_json::from_str(r#"{"colors":[[1,2,3]],"layers":[{"color":0,"parts":1.0}],"edits":[]}"#).unwrap();
+        assert_eq!((d.wish.len(), d.validate()), (0, Ok(())));
     }
 
     #[test]

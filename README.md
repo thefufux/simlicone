@@ -48,6 +48,19 @@ cargo run --release -p simlicone
 
 Ctrl+Z annule, Ctrl+Y rétablit. La liste « Couleurs à préparer » donne le volume et la masse de chaque couleur, retouches comprises. Une couleur déposée remplace celle qui se trouvait là : le volume total ne change pas.
 
+### Partir du résultat souhaité
+
+Au lieu de composer le contenant, tu peux peindre la pièce que tu veux :
+
+1. Dans l'onglet **Résultat souhaité**, peins la pièce au clic gauche (clic droit pour tourner). Une zone laissée grise est libre : moins tu en demandes, plus la recette a de chances d'être fidèle.
+2. Calcule la coulée si ce n'est pas déjà fait : la recette dépend du trajet du silicone, donc du contenant, du silicone et du versement choisis.
+3. **Trouver la recette** remplace le contenu du contenant par des couches, puis des colonnes et des taches dans l'ordre affiché (volume et position). Ctrl+Z rend l'ancien contenu. Ces dépôts remplacent la couleur en place, ils ne s'ajoutent pas : la recette décrit le contenu à obtenir. Pour les quantités à préparer, fie-toi à « Couleurs à préparer ».
+4. Compare avec **Pièce démoulée**. Le logiciel affiche la part de la zone peinte qui a la bonne couleur, au total et par couleur. Ce score suit tes retouches.
+
+Si le score est bas, change le versement (mode, point, durée), recalcule, puis relance la recherche. Les grandes zones sortent bien ; un texte ou un logo précis, en général non. Le dessus de la coulée est la face la moins fiable. Le score vaut pour le calcul, pas pour une vraie coulée.
+
+### Enregistrer et exporter
+
 4. Enregistrer (Ctrl+S) dans un fichier `.simlicone`. Il contient la pièce, les réglages, les couleurs et le résultat : il se rouvre sans refaire le calcul.
 5. Exporter :
    - **Image** : PNG à fond transparent, dans la vue actuelle.
@@ -61,7 +74,7 @@ Le [protocole](docs/coulee-test/PROTOCOLE.md) explique comment comparer le calcu
 
 ## État
 
-Fait : solveur GPU, coulée par gobelet incliné, retourné ou percé, import STL/OBJ, moule et avertissements, interface 3D, éditeur de couleurs avec annulation, projets, exports.
+Fait : solveur GPU, coulée par gobelet incliné, retourné ou percé, import STL/OBJ, moule et avertissements, interface 3D, éditeur de couleurs avec annulation, recherche du contenant à partir du résultat souhaité, projets, exports.
 À faire : calibration sur de vraies coulées (protocole prêt).
 
 Essais sans interface : `cargo run -p simlicone-cli -- --model exemple --out out/essai` (`--mode retourne`, ou `--mode trou --trou 15`).

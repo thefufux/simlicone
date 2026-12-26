@@ -117,6 +117,7 @@ mod tests {
             colors: vec![[200, 30, 30], [20, 60, 180]],
             layers: vec![Layer { color: 0, parts: 1.0 }, Layer { color: 1, parts: 1.0 }],
             edits: vec![],
+            wish: vec![],
         };
         let outcome = Outcome {
             map: SurfaceMap::new(&mold.grid, &tracers),

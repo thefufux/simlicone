@@ -21,6 +21,16 @@ La couleur n'influence pas l'écoulement : on simule une fois, chaque particule 
 - Défaut connu : il manque de la matière dans le premier quart de voxel contre le fond (densité 0,97 en bas).
 - Protocole et prédictions : `docs/coulee-test/`. Les refaire si le solveur change.
 
+## Résultat souhaité (`recipe.rs` dans `sim`, `wish.rs` dans `app`)
+- Aucune simulation inverse : les points peints reportent leur demande sur l'origine des particules voisines, et la note d'un contenant est une somme par particule. Couches par programmation dynamique, versements un par un puis replacés.
+- `Design.wish` est dans le repère du fichier de la pièce (`Placement` fait le passage au moule) ; il ne change jamais `Contents`. Une nouvelle pièce l'efface, historique compris.
+- `reach` (`recipe.rs`) et `Contents::pour` mesurent la même forme : les modifier ensemble. Le score affiché vient du vrai `Contents`, pas de la note.
+- Les versements suivent la règle de `Contents::pour` (remplacer, volume total constant) : à la main, verser déplace le silicone et ajoute du volume. Non modélisé.
+- Poids d'une couleur : aire^-0,75 au total. À 0,5, une petite tache est ignorée ; à 1, le fond se dégrade.
+- L'aperçu affiche les points de surface comme des particules, par `pattern` ; la teinte libre est la dernière de la palette.
+- Mesuré (exemple, incliné, recette trouvée en Normale puis jugée en Fine) : moitiés 95 à 96 %, tache dessous 89 %, disque dessous 83 %, disque dessus 58 %. Sur sa propre maille, une recette obtient 81 à 97 % : ce chiffre seul est flatteur. Retourné, Brouillon et Normale ne s'accordent pas (53 % sur deux moitiés en x).
+- Mesurer : `--out` une fois par maille, puis `--recette dossier --note autre --dx-note maille`, sans refaire la coulée.
+
 ## Projets et exports
 - `project.rs` (`app`) : `.simlicone` = zip (JSON + tableaux binaires). Tout champ ajouté au JSON doit garder les anciens fichiers lisibles (`serde(default)`) ou augmenter `VERSION`. `load` valide tout ce qu'il lit.
 - `export.rs` : maillage affiné puis coloré par `SurfaceMap::color`.
@@ -57,5 +67,5 @@ APIC sur grille MAC : viscosité implicite (contrainte complète, Chebyshev), pr
 
 ## Commandes
 - `cargo test` (GPU requis)
-- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
+- `cargo run -p simlicone -- [modèle] --capture out/a.png [--normale] [--angle -1] [--mode incline|retourne|trou] [--outil batonnet] [--souhait voulu|obtenu] [--animation 12 [--sans-gobelet]] [--export out/base]` : calcule, enregistre une image de la fenêtre et quitte.
 - `cargo run -p simlicone-cli -- --pour 5 --drain 3 --out out/x` ; `--against out/ref` compare à une coulée de même maille et même volume. `--faces out/ref` compare les faces des essais A et B entre deux finesses.

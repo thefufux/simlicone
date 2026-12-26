@@ -4,6 +4,11 @@
 //!         [--mode incline|retourne|trou] [--trou 15]
 //!         [--faces dossier] compare les faces des essais A et B à une autre finesse (dossier de --out)
 //!         simlicone-cli --disque 90x15 fichier.stl   (pièce des coulées tests, en mm)
+//!         simlicone-cli --model m --dx 2 --recette dossier [--note dossier --dx-note 1.4] [--versements 4]
+//!            inverse des motifs types sur une coulée enregistrée par --out, sans la refaire ; --note juge
+//!            les mêmes recettes sur une coulée d'une autre finesse. Mêmes --model, --margin et maille qu'à --out.
+
+mod recipes;
 
 use simlicone_core::{Container, Method, Silicone, left_above_hole};
 use simlicone_geometry::{Cell, Mesh, Mold, Up, VoxelGrid, voxelize_open_mold};
@@ -26,6 +31,14 @@ fn main() -> Result<(), String> {
         return write_disc(path.as_ref(), read(d)?, read(h)?);
     }
     let dx = num("--dx", 2.0)?;
+    if let Some(dir) = text("--recette") {
+        let name = text("--model").ok_or("--recette demande --model")?;
+        let mesh = if name == "exemple" { Mesh::example() } else { Mesh::load(name.as_ref())? };
+        let margin = num("--margin", 1.15)?;
+        let cast = recipes::Cast::load(dir.as_ref(), &mesh, dx, margin)?;
+        let judge = text("--note").map(|d| recipes::Cast::load(d.as_ref(), &mesh, num("--dx-note", dx)?, margin)).transpose()?;
+        return recipes::run(&cast, judge.as_ref(), num("--versements", 4.0)? as usize);
+    }
     // `--model` : fichier STL/OBJ (axe Z vers le haut) ou « exemple » ; sinon cylindre de 200 ml.
     let (radius, mut height) = (40.0, 40.0);
     let mut target = [0.0; 2];

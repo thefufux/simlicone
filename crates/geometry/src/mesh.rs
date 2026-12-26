@@ -36,6 +36,39 @@ impl Up {
             Up::XMinus => [z, y, -x],
         }
     }
+
+    fn undo(self, p: V3) -> V3 {
+        match self {
+            Up::YPlus => Up::YMinus.apply(p),
+            Up::YMinus => Up::YPlus.apply(p),
+            Up::XPlus => Up::XMinus.apply(p),
+            Up::XMinus => Up::XPlus.apply(p),
+            Up::ZPlus | Up::ZMinus => self.apply(p),
+        }
+    }
+}
+
+/// Place de la pièce dans le moule : passe du repère du fichier à celui du moule, et retour.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    up: Up,
+    shift: V3,
+}
+
+impl Placement {
+    pub fn to_mold(&self, p: V3) -> V3 {
+        sub(self.up.apply(p), self.shift)
+    }
+    pub fn to_file(&self, p: V3) -> V3 {
+        self.up.undo([0, 1, 2].map(|a| p[a] + self.shift[a]))
+    }
+    /// Directions : sans le décalage.
+    pub fn turn_to_mold(&self, n: V3) -> V3 {
+        self.up.apply(n)
+    }
+    pub fn turn_to_file(&self, n: V3) -> V3 {
+        self.up.undo(n)
+    }
 }
 
 fn sub(a: V3, b: V3) -> V3 {
@@ -151,12 +184,60 @@ impl Mesh {
 
     /// Place la pièce dans le moule : `up` vers +z, base à z = 0, centrée en x et y.
     pub fn oriented(&self, up: Up) -> Mesh {
-        let vertices: Vec<V3> = self.vertices.iter().map(|&v| up.apply(v)).collect();
-        let mut out = Mesh { vertices, triangles: self.triangles.clone() };
-        let (lo, hi) = out.bounds();
-        let shift = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), lo[2]];
-        out.vertices.iter_mut().for_each(|v| *v = sub(*v, shift));
+        let place = self.placement(up);
+        Mesh { vertices: self.vertices.iter().map(|&v| place.to_mold(v)).collect(), triangles: self.triangles.clone() }
+    }
+
+    pub fn placement(&self, up: Up) -> Placement {
+        let (lo, hi) = Mesh { vertices: self.vertices.iter().map(|&v| up.apply(v)).collect(), triangles: vec![] }.bounds();
+        Placement { up, shift: [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), lo[2]] }
+    }
+
+    /// Environ `count` points répartis sur la surface, d'aires égales, avec leur normale.
+    pub fn scatter(&self, count: usize) -> Vec<[V3; 2]> {
+        let step = self.area() / count as f64;
+        let mut out = Vec::with_capacity(count);
+        let mut seen = 0.0;
+        for t in &self.triangles {
+            let [a, b, c] = self.corners(t);
+            let (ab, ac) = (sub(b, a), sub(c, a));
+            let n = cross(ab, ac);
+            let len = dot(n, n).sqrt();
+            seen += 0.5 * len;
+            while (out.len() as f64 + 0.5) * step < seen {
+                // Suite à faible discrépance : régulière sur les grandes faces, sans trame.
+                let k = out.len() as f64 + 0.5;
+                let (mut u, mut v) = ((k * 0.754_877_666_246_693).fract(), (k * 0.569_840_290_998_053).fract());
+                if u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                out.push([[0, 1, 2].map(|i| a[i] + u * ab[i] + v * ac[i]), n.map(|x| x / len)]);
+            }
+        }
         out
+    }
+
+    /// Premier point de la surface rencontré par le rayon, et sa normale.
+    pub fn hit(&self, from: V3, along: V3) -> Option<[V3; 2]> {
+        let mut best: Option<(f64, V3)> = None;
+        for t in &self.triangles {
+            let [a, b, c] = self.corners(t);
+            let (ab, ac, ao) = (sub(b, a), sub(c, a), sub(from, a));
+            let n = cross(ab, ac);
+            let det = -dot(along, n);
+            if det.abs() < 1e-14 {
+                continue;
+            }
+            let e = cross(ao, along);
+            let (d, u, v) = (dot(ao, n) / det, dot(ac, e) / det, -dot(ab, e) / det);
+            if d > 0.0 && u >= 0.0 && v >= 0.0 && u + v <= 1.0 && best.is_none_or(|(near, _)| d < near) {
+                best = Some((d, n));
+            }
+        }
+        best.map(|(d, n)| {
+            let len = dot(n, n).sqrt();
+            [[0, 1, 2].map(|i| from[i] + d * along[i]), n.map(|x| x / len)]
+        })
     }
 
     /// Normale à chaque coin de triangle, lissée sauf aux arêtes vives (plus de 40°).
@@ -286,6 +367,35 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_goes_back_and_forth() {
+        let m = Mesh::example();
+        for up in Up::ALL {
+            let place = m.placement(up);
+            let turned = m.oriented(up);
+            for (v, w) in m.vertices.iter().zip(&turned.vertices).step_by(97) {
+                let back = place.to_file(*w);
+                assert!((0..3).all(|a| (back[a] - v[a]).abs() < 1e-9), "{up:?}");
+            }
+            assert_eq!(place.turn_to_file(place.turn_to_mold([0.1, 0.2, 0.3])), [0.1, 0.2, 0.3]);
+        }
+    }
+
+    #[test]
+    fn ray_finds_the_near_face_and_points_cover_it() {
+        let m = cube(10.0).oriented(Up::ZPlus);
+        let [p, n] = m.hit([1.0, 2.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+        assert!((0..3).all(|a| (p[a] - [1.0, 2.0, 10.0][a]).abs() < 1e-9) && n[2] > 0.99, "{p:?} {n:?}");
+        assert!(m.hit([20.0, 0.0, 50.0], [0.0, 0.0, -1.0]).is_none());
+        assert!(m.hit([1.0, 2.0, 50.0], [0.0, 0.0, 1.0]).is_none(), "derrière l'œil");
+        let points = m.scatter(6000);
+        assert!(points.len().abs_diff(6000) <= 1);
+        let top: Vec<_> = points.iter().filter(|q| (q[0][2] - 10.0).abs() < 1e-9).collect();
+        assert!(top.len().abs_diff(1000) < 5, "{}", top.len());
+        let corner = top.iter().filter(|q| q[0][0] > 0.0 && q[0][1] > 0.0).count();
+        assert!(corner.abs_diff(250) < 15, "{corner}");
+    }
 
     pub fn cube(s: f64) -> Mesh {
         let vertices = (0..8).map(|n| [n & 1, n >> 1 & 1, n >> 2].map(|v| v as f64 * s)).collect();

@@ -5,7 +5,7 @@ mod contents;
 mod design;
 
 pub use contents::Contents;
-pub use design::{Builder, Design, Edit, Layer, PourShape, layer_volumes};
+pub use design::{Builder, Design, Edit, Layer, PourShape, Wish, layer_volumes};
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;

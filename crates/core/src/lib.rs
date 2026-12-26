@@ -2,10 +2,12 @@
 //! (1 ml = 1000 mm³), sauf mention contraire.
 
 mod contents;
+mod deposit;
 mod design;
 
 pub use contents::Contents;
-pub use design::{Builder, Design, Edit, Layer, PourShape, Wish, layer_volumes};
+pub use deposit::{Deposit, Reduced};
+pub use design::{Builder, Design, Edit, Layer, PourShape, Wish, added, layer_volumes, squeeze};
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;

@@ -1113,8 +1113,8 @@ impl eframe::App for App {
 fn demo_edits() -> Vec<Edit> {
     let zigzag = (0..60).map(|i| [-26.0 + i as f64 * 0.88, 20.0 * (i as f64 * 0.42).sin()]).collect();
     vec![
-        Edit::Pour { color: 2, at: [14.0, 8.0], volume: 12_000.0, shape: PourShape::Column },
-        Edit::Pour { color: 0, at: [-14.0, -6.0], volume: 8_000.0, shape: PourShape::Puddle },
+        Edit::Add { color: 2, at: [14.0, 8.0], volume: 12_000.0, shape: PourShape::Column },
+        Edit::Add { color: 0, at: [-14.0, -6.0], volume: 8_000.0, shape: PourShape::Puddle },
         Edit::Brush { color: 1, radius: 4.0, points: vec![[-20.0, 0.0, 15.0], [20.0, 0.0, 28.0]] },
         Edit::Stir { radius: 3.0, depth: 0.9, points: zigzag },
     ]

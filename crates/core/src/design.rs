@@ -19,10 +19,14 @@ pub enum PourShape {
     Column,
 }
 
-/// Retouche du contenu. Le volume total ne change pas : la couleur déposée remplace
-/// celle qui se trouvait là. Longueurs en mm, axe du contenant en x = y = 0.
+/// Retouche du contenu. Longueurs en mm, axe du contenant en x = y = 0. Le volume total est fixé
+/// d'avance : ce que `Add` ajoute est retiré des couches.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Edit {
+    /// Silicone versé : il s'ajoute, écarte celui en place et fait monter le niveau.
+    /// `at` se lit à la surface, une fois versé.
+    Add { color: u8, at: [f64; 2], volume: f64, shape: PourShape },
+    /// Ancien versement, qui remplace la couleur en place. Gardé pour les projets existants.
     Pour { color: u8, at: [f64; 2], volume: f64, shape: PourShape },
     Brush { color: u8, radius: f64, points: Vec<[f64; 3]> },
     /// `depth` : part de la hauteur de silicone atteinte par la pointe (0 à 1).
@@ -32,14 +36,14 @@ pub enum Edit {
 impl Edit {
     pub fn color(&self) -> Option<u8> {
         match self {
-            Edit::Pour { color, .. } | Edit::Brush { color, .. } => Some(*color),
+            Edit::Add { color, .. } | Edit::Pour { color, .. } | Edit::Brush { color, .. } => Some(*color),
             Edit::Stir { .. } => None,
         }
     }
 
     fn color_mut(&mut self) -> Option<&mut u8> {
         match self {
-            Edit::Pour { color, .. } | Edit::Brush { color, .. } => Some(color),
+            Edit::Add { color, .. } | Edit::Pour { color, .. } | Edit::Brush { color, .. } => Some(color),
             Edit::Stir { .. } => None,
         }
     }
@@ -101,7 +105,7 @@ impl Design {
         let edits = self.edits.iter().all(|e| {
             e.color().is_none_or(known)
                 && match e {
-                    Edit::Pour { at, volume, .. } => finite(at) && volume.is_finite() && *volume > 0.0,
+                    Edit::Add { at, volume, .. } | Edit::Pour { at, volume, .. } => finite(at) && volume.is_finite() && *volume > 0.0,
                     Edit::Brush { radius, points, .. } => *radius > 0.0 && radius.is_finite() && points.iter().all(|p| finite(p)),
                     Edit::Stir { radius, depth, points } => *radius > 0.0 && finite(&[*radius, *depth]) && points.iter().all(|p| finite(p)),
                 }
@@ -137,10 +141,21 @@ pub fn layer_volumes(layers: &[Layer], total: f64) -> Vec<f64> {
     layers.iter().map(|l| if sum > 0.0 { total * l.parts.max(0.0) / sum } else { 0.0 }).collect()
 }
 
+/// Volume apporté par les versements (mm³), à retirer des couches.
+pub fn added(edits: &[Edit]) -> f64 {
+    edits.iter().map(|e| if let Edit::Add { volume, .. } = e { *volume } else { 0.0 }).sum()
+}
+
+/// Facteur appliqué aux versements quand ils ne tiennent pas dans le volume total : 1 d'ordinaire.
+pub fn squeeze(edits: &[Edit], total: f64) -> f64 {
+    (0.95 * total / added(edits).max(1e-9)).min(1.0)
+}
+
 /// Reconstruit le contenu en ne rejouant que les retouches qui ont changé.
 #[derive(Default)]
 pub struct Builder {
-    base: Option<(Container, f64, Vec<Layer>)>,
+    /// Contenant, volume total, volume des couches et ces couches.
+    base: Option<(Container, [f64; 3], Vec<Layer>)>,
     edits: Vec<Edit>,
     /// Contenu après les `n` premières retouches.
     stages: Vec<(usize, Contents)>,
@@ -150,9 +165,12 @@ impl Builder {
     const MAX_STAGES: usize = 24;
 
     pub fn build(&mut self, container: &Container, total: f64, design: &Design) -> &Contents {
-        let base = (*container, total, design.layers.clone());
+        // Un versement de plus réduit les couches : tout est alors à refaire.
+        let scale = squeeze(&design.edits, total);
+        let rest = total - scale * added(&design.edits);
+        let base = (*container, [total, rest, scale], design.layers.clone());
         if self.base.as_ref() != Some(&base) {
-            self.stages = vec![(0, Contents::from_layers(container, &design.layers, total))];
+            self.stages = vec![(0, Contents::from_layers(container, &design.layers, rest).within(total))];
             self.base = Some(base);
             self.edits.clear();
         }
@@ -162,7 +180,10 @@ impl Builder {
         let done = self.stages.last().unwrap().0;
         for (n, edit) in design.edits.iter().enumerate().skip(done) {
             let mut next = self.stages.last().unwrap().1.clone();
-            next.apply(edit);
+            match edit {
+                Edit::Add { color, at, volume, shape } => next.apply(&Edit::Add { color: *color, at: *at, volume: volume * scale, shape: *shape }),
+                other => next.apply(other),
+            }
             self.stages.push((n + 1, next));
             if self.stages.len() > Self::MAX_STAGES {
                 // On garde la base et les étapes récentes, les plus utiles pour annuler.
@@ -228,5 +249,30 @@ mod tests {
         d.edits.push(undone);
         d.layers[0].parts = 3.0;
         assert!(*b.build(&cup, total, &d) == fresh(&d));
+        for volume in [15_000.0, 30_000.0, 200_000.0, 300_000.0] {
+            d.edits.push(Edit::Add { color: 1, at: [10.0, 0.0], volume, shape: PourShape::Puddle });
+            assert!(*b.build(&cup, total, &d) == fresh(&d));
+        }
+    }
+
+    #[test]
+    fn poured_volumes_add_up_and_push_the_rest() {
+        let cup = Container { top_diameter: 80.0, bottom_diameter: 60.0, height: 100.0 };
+        let total = 150_000.0;
+        let mut d = design();
+        let add = |color, at, volume, shape| Edit::Add { color, at, volume, shape };
+        // Un trait à mi-hauteur suit les couches quand on verse ensuite.
+        let z = cup.fill_height(0.5 * total).unwrap();
+        d.edits.push(Edit::Brush { color: 1, radius: 4.0, points: vec![[0.0, 0.0, z]] });
+        d.edits.push(add(1, [20.0, 0.0], 30_000.0, PourShape::Column));
+        d.edits.push(add(1, [-20.0, 0.0], 20_000.0, PourShape::Puddle));
+        let c = Builder::default().build(&cup, total, &d).clone();
+        assert!((c.level() - cup.fill_height(total).unwrap()).abs() < 1e-6);
+        let v = c.volumes(3, total);
+        assert!((v[1] / 50_300.0 - 1.0).abs() < 0.02 && (v[0] / v[2] - 1.0).abs() < 0.03, "{v:?}");
+        assert_eq!([c.id_at([20.0, 0.0, 1.0]), c.id_at([-20.0, 0.0, 1.0]), c.id_at([-20.0, 0.0, c.level()])], [1, 0, 1]);
+        // Trop de versements : ils sont réduits, les couches gardent 5 %.
+        d.edits.push(add(1, [0.0, 0.0], 400_000.0, PourShape::Column));
+        assert!((Builder::default().build(&cup, total, &d).volumes(3, total)[1] / total - 0.95).abs() < 0.01);
     }
 }

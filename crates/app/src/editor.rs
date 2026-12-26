@@ -1,8 +1,8 @@
 //! Éditeur des couleurs du contenant : palette, couches, retouches, historique.
 
 use crate::app::{WARN, muted, section};
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
-use simlicone_core::{Builder, Container, Contents, Design, Edit, Layer, PourShape, Silicone, layer_volumes};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
+use simlicone_core::{Builder, Container, Contents, Deposit, Design, Edit, Layer, PourShape, Silicone, added, layer_volumes, squeeze};
 use simlicone_sim::recipe::Recipe;
 use std::time::{Duration, Instant};
 
@@ -330,7 +330,8 @@ impl Editor {
 
     fn layers_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(muted("De la dernière versée, en haut, à la première, au fond.".into()));
-        let volumes = layer_volumes(&self.design.layers, self.total);
+        let scale = squeeze(&self.design.edits, self.total);
+        let volumes = layer_volumes(&self.design.layers, self.total - scale * added(&self.design.edits));
         let mut layers = self.design.layers.clone();
         let mut action = None;
         let last = layers.len() - 1;
@@ -380,7 +381,14 @@ impl Editor {
             return;
         }
         section(ui, "Puis, dans l'ordre");
-        ui.label(muted(format!("Chaque dépôt remplace la couleur en place : le total reste de {:.0} ml.", self.total / 1e3)));
+        let scale = squeeze(&self.design.edits, self.total);
+        let poured = scale * added(&self.design.edits);
+        if poured > 0.0 {
+            ui.label(muted(format!("{:.0} ml de couches, puis {:.0} ml versés dessus.", (self.total - poured) / 1e3, poured / 1e3)));
+        }
+        if scale < 1.0 {
+            ui.label(RichText::new("Trop de versements pour ce volume : ils sont réduits d'autant.").color(WARN));
+        }
         let mut remove = None;
         egui::Grid::new("retouches").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
             for (i, edit) in self.design.edits.iter().enumerate() {
@@ -388,8 +396,14 @@ impl Editor {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 18.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 4.0, fill);
                 match edit {
-                    Edit::Pour { at, volume, shape, .. } => {
-                        ui.label(format!("{} {:.1} ml", if *shape == PourShape::Column { "Colonne" } else { "Tache" }, volume / 1e3));
+                    Edit::Add { at, volume, shape, .. } | Edit::Pour { at, volume, shape, .. } => {
+                        let name = if *shape == PourShape::Column { "Colonne" } else { "Tache" };
+                        if let Edit::Add { .. } = edit {
+                            ui.label(format!("{name} {:.1} ml", scale * volume / 1e3));
+                        } else {
+                            ui.label(format!("{name} {:.1} ml *", volume / 1e3))
+                                .on_hover_text("Versement d'un ancien projet : il remplace la couleur en place au lieu de s'ajouter. Retire-le et verse de nouveau pour un geste réaliste.");
+                        }
                         ui.label(muted(format!("x {:.0}, y {:.0} mm", at[0], at[1])))
                             .on_hover_text("Depuis le centre, vu de dessus : x vers la droite, côté bord verseur ; y vers le haut. L'onglet Verser montre cette vue.");
                     }
@@ -415,21 +429,29 @@ impl Editor {
 
     fn pour_ui(&mut self, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.shape, PourShape::Column, "Colonne").on_hover_text("De la surface jusqu'au fond");
-            ui.selectable_value(&mut self.shape, PourShape::Puddle, "Tache").on_hover_text("Étalée sous la surface");
+            ui.selectable_value(&mut self.shape, PourShape::Column, "Colonne").on_hover_text("De la surface jusqu'au fond, en écartant le silicone en place");
+            ui.selectable_value(&mut self.shape, PourShape::Puddle, "Tache").on_hover_text("Étalée sous la surface, elle fait monter le niveau autour d'elle");
         });
-        let max = (self.total / 1e3 * 0.8).max(1.0);
-        slider(ui, "Volume", &mut self.pour_ml, 0.5..=max, " ml");
-        ui.label(muted("Clique dans le contenant, vu de dessus.".into()));
+        // Les couches gardent au moins 5 % du volume.
+        let free = (0.95 * self.total - added(&self.design.edits)) / 1e3;
+        if free < 0.5 {
+            ui.label(RichText::new("Plus de place : retire un versement avant d'en ajouter.").color(WARN));
+        } else {
+            self.pour_ml = self.pour_ml.min(free);
+            slider(ui, "Volume", &mut self.pour_ml, 0.5..=free, " ml");
+            ui.label(muted("Clique dans le contenant, vu de dessus. Les couches sont réduites d'autant.".into()));
+        }
         let volume = self.pour_ml * 1e3;
-        // Rayon d'une forme entière, pour l'aperçu sous le curseur.
-        let radius = match self.shape {
-            PourShape::Column => (volume / std::f64::consts::PI / self.contents.level().max(1.0)).sqrt(),
-            PourShape::Puddle => (volume * 3.0 / std::f64::consts::PI).cbrt(),
+        // Contour à la surface une fois versé : près de la paroi, il s'étend vers le centre.
+        let wall = self.container.radius_at(self.contents.level());
+        let deposit = Deposit::new(&self.container, [0.0; 2], volume / self.total, self.total, self.shape);
+        let mark = move |p: [f64; 2]| {
+            let (center, r) = deposit.moved(p.map(|v| v / wall)).outline();
+            (center.map(|v| v * wall), r * wall)
         };
-        let (response, at) = self.canvas(ui, Plane::Top(self.contents.level()), radius, self.rgb(self.color));
-        if let Some(p) = at.filter(|p| response.clicked() && self.contents.is_inside(*p)) {
-            self.design.edits.push(Edit::Pour { color: self.color, at: [p[0], p[1]], volume, shape: self.shape });
+        let (response, at) = self.canvas(ui, Plane::Top(self.contents.level()), mark, self.rgb(self.color));
+        if let Some(p) = at.filter(|p| free >= 0.5 && response.clicked() && self.contents.is_inside(*p)) {
+            self.design.edits.push(Edit::Add { color: self.color, at: [p[0], p[1]], volume, shape: self.shape });
         }
         false
     }
@@ -454,7 +476,7 @@ impl Editor {
             Plane::Top(z)
         };
         let radius = self.brush_diameter * 0.5;
-        let (response, at) = self.canvas(ui, plane, radius, self.rgb(self.color));
+        let (response, at) = self.canvas(ui, plane, |p| (p, radius), self.rgb(self.color));
         self.stroke(ui, &response, at, |e, from, to| Edit::Brush {
             color: e.color,
             radius,
@@ -470,7 +492,7 @@ impl Editor {
         ui.label(muted("Trace le trajet du bâtonnet, vu de dessus.".into()));
         let radius = self.stick_diameter * 0.5;
         let level = self.contents.level();
-        let (response, at) = self.canvas(ui, Plane::Top(level), radius, Color32::from_rgb(214, 180, 130));
+        let (response, at) = self.canvas(ui, Plane::Top(level), |p| (p, radius), Color32::from_rgb(214, 180, 130));
         // Le bâtonnet ne traverse pas la paroi.
         let max = self.container.radius_at(level) - radius;
         let at = at.map(|p| {
@@ -517,7 +539,7 @@ impl Editor {
         let last = match &live.edit {
             Edit::Brush { points, .. } => points.last().copied(),
             Edit::Stir { points, .. } => points.last().map(|q| [q[0], q[1], p[2]]),
-            Edit::Pour { .. } => None,
+            Edit::Add { .. } | Edit::Pour { .. } => None,
         };
         let moved = last.is_some_and(|q| (0..3).map(|a| (p[a] - q[a]).powi(2)).sum::<f64>() > 0.25);
         if moved {
@@ -525,7 +547,7 @@ impl Editor {
             match &mut live.edit {
                 Edit::Brush { points, .. } => points.push(p),
                 Edit::Stir { points, .. } => points.push([p[0], p[1]]),
-                Edit::Pour { .. } => {}
+                Edit::Add { .. } | Edit::Pour { .. } => {}
             }
             self.texture_plane = None;
         }
@@ -533,8 +555,9 @@ impl Editor {
         moved
     }
 
-    /// Affiche la coupe et renvoie le point du contenant sous la souris (mm).
-    fn canvas(&mut self, ui: &mut egui::Ui, plane: Plane, radius: f64, color: Color32) -> (egui::Response, Option<[f64; 3]>) {
+    /// Affiche la coupe et renvoie le point du contenant sous la souris (mm). `mark` : centre et
+    /// rayon du cercle à montrer pour un point du plan (mm).
+    fn canvas(&mut self, ui: &mut egui::Ui, plane: Plane, mark: impl Fn([f64; 2]) -> ([f64; 2], f64), color: Color32) -> (egui::Response, Option<[f64; 3]>) {
         let side = ui.available_width().min(300.0);
         let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click_and_drag());
         let level = self.contents.level();
@@ -578,8 +601,11 @@ impl Editor {
 
         let at = response.interact_pointer_pos().or(response.hover_pos()).map(|p| {
             let d = p - rect.center();
-            painter.circle_stroke(p, (radius / scale) as f32, Stroke::new(3.0, Color32::from_black_alpha(120)));
-            painter.circle_stroke(p, (radius / scale) as f32, Stroke::new(1.5, color));
+            let here = [d.x as f64 * scale, -d.y as f64 * scale];
+            let (center, radius) = mark(here);
+            let center = p + egui::vec2(((center[0] - here[0]) / scale) as f32, ((here[1] - center[1]) / scale) as f32);
+            painter.circle_stroke(center, (radius / scale) as f32, Stroke::new(3.0, Color32::from_black_alpha(120)));
+            painter.circle_stroke(center, (radius / scale) as f32, Stroke::new(1.5, color));
             plane.point(d.x as f64 * scale, mid - d.y as f64 * scale)
         });
         (response, at)
@@ -669,10 +695,17 @@ mod tests {
         b.editor.color = 2;
         let before = b.editor.contents.clone();
         b.drag(&[[12.0, 5.0]]);
-        let Some(Edit::Pour { color: 2, at, volume, .. }) = b.editor.design.edits.first() else { panic!("rien de versé") };
+        let Some(Edit::Add { color: 2, at, volume, .. }) = b.editor.design.edits.first() else { panic!("rien de versé") };
         assert!((at[0] - 12.0).abs() < 0.3 && (at[1] - 5.0).abs() < 0.3 && *volume == 10_000.0, "{at:?}");
         assert_eq!(b.editor.contents.id_at([12.0, 5.0, 5.0]), 2);
         let after = b.editor.contents.clone();
+        // 10 ml de plus dans le même total, pris sur les couches. Tolérance : une tranche de voxels
+        // (1,5 ml), car les bords des couches y sont arrondis.
+        assert!((after.level() - before.level()).abs() < 1e-6);
+        for (i, v) in b.editor.volumes.iter().enumerate() {
+            let expected = 35_000.0 + if i == 2 { 10_000.0 } else { 0.0 };
+            assert!((v - expected).abs() < 1500.0, "{:?}", b.editor.volumes);
+        }
 
         b.key(Key::Z);
         assert!(b.editor.design.edits.is_empty() && b.editor.contents == before);
@@ -749,7 +782,7 @@ mod tests {
         b.editor.design.wish.push(Wish::Fill { color: 1 });
         assert_eq!(b.frame(vec![]), Change::default(), "le souhait ne change pas le contenu");
         let before = b.editor.design.clone();
-        let edits = vec![Edit::Pour { color: 2, at: [0.0; 2], volume: 9000.0, shape: PourShape::Column }];
+        let edits = vec![Edit::Add { color: 2, at: [0.0; 2], volume: 9000.0, shape: PourShape::Column }];
         b.editor.adopt(Recipe { layers: vec![Layer { color: 1, parts: 10.0 }], edits });
         assert_eq!(b.editor.contents().id_at([0.0, 0.0, 5.0]), 2);
         b.frame(vec![]);

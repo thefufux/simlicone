@@ -4,7 +4,7 @@
 
 use crate::surface::SurfaceMap;
 use rayon::prelude::*;
-use simlicone_core::{Container, Contents, Edit, Layer, PourShape, Wish};
+use simlicone_core::{Container, Deposit, Edit, Layer, PourShape, Reduced, Wish};
 use simlicone_geometry::{Mesh, Placement};
 
 /// Points répartis sur la surface de la pièce, dans le repère du moule. Tous ont la même aire.
@@ -174,10 +174,12 @@ const THINNEST: usize = 5;
 /// Gain exigé pour chaque couche et chaque versement, en part de la demande totale.
 const LAYER_COST: f64 = 0.004;
 const POUR_COST: f64 = 0.008;
-/// Volumes essayés, en part du volume total.
+/// Part du volume total laissée au moins aux couches.
+const LEAST_LAYERS: f64 = 0.1;
+/// Volumes essayés, en part du silicone présent une fois versé.
 const SMALLEST: f64 = 0.015;
 const LARGEST: f64 = 0.6;
-const VOLUMES: usize = 12;
+const VOLUMES: usize = 10;
 
 /// Demande de chaque couleur, rapportée à l'origine des particules. Elle s'additionne : la note
 /// d'un contenant est la somme, sur les particules, de la demande de la couleur reçue.
@@ -224,20 +226,12 @@ impl Demand {
 struct Pour {
     /// Rang de la couleur dans `Demand::colors`.
     color: usize,
+    /// Point de versement réduit (disque unité).
     at: [f64; 2],
-    volume: f64,
+    /// Part du silicone présent une fois ce versement fait. Verser ensuite autre chose réduit donc
+    /// son volume, sans déformer ce qui a déjà été trouvé.
+    share: f64,
     shape: PourShape,
-    /// Étendue équivalente au volume, pour `reach`.
-    limit: f64,
-}
-
-/// Même mesure que `Contents::pour`.
-fn reach(shape: PourShape, at: [f64; 2], level: f64, p: [f64; 3]) -> f64 {
-    let r2 = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2);
-    match shape {
-        PourShape::Column => r2,
-        PourShape::Puddle => r2 + (2.0 * (level - p[2])).powi(2),
-    }
 }
 
 #[derive(Clone)]
@@ -247,116 +241,197 @@ struct Plan {
     pours: Vec<Pour>,
 }
 
-struct Search<'a> {
-    demand: &'a Demand,
-    /// Tranche de volume de chaque particule.
-    bins: Vec<u8>,
-    /// Points d'égal volume dans le silicone, pour relier volume et étendue.
-    filling: Vec<[f64; 3]>,
+/// Grille du contenu réduit, pour lire vite un contenu déjà décrit.
+const GRID: [usize; 3] = [64, 64, BINS];
+
+/// Grille plus large, pour comparer vite des milliers de versements.
+const COARSE: [usize; 3] = [20, 20, 40];
+
+fn cell((u, w): Reduced, grid: [usize; 3]) -> usize {
+    let c = [(u[0] + 1.0) * 0.5, (u[1] + 1.0) * 0.5, w];
+    let c = [0, 1, 2].map(|a| ((c[a] * grid[a] as f64) as usize).min(grid[a] - 1));
+    c[0] + grid[0] * (c[1] + grid[1] * c[2])
+}
+
+/// Origines regroupées par case, et leur demande par couleur.
+#[derive(Default)]
+struct Spots {
+    points: Vec<Reduced>,
+    need: Vec<f32>,
+    colors: usize,
+}
+
+impl Spots {
+    fn new<'a>(colors: usize, grid: [usize; 3], items: impl Iterator<Item = (Reduced, &'a [f32])>) -> Self {
+        let mut slot = vec![u32::MAX; grid.iter().product()];
+        let mut counts: Vec<f64> = Vec::new();
+        let mut out = Self { colors, ..Default::default() };
+        for (p, need) in items {
+            let n = &mut slot[cell(p, grid)];
+            if *n == u32::MAX {
+                *n = counts.len() as u32;
+                counts.push(0.0);
+                out.points.push(([0.0; 2], 0.0));
+                out.need.resize(out.need.len() + colors, 0.0);
+            }
+            let n = *n as usize;
+            // Moyenne des positions d'une même case : elle y reste.
+            counts[n] += 1.0;
+            let (u, w) = &mut out.points[n];
+            (0..2).for_each(|a| u[a] += (p.0[a] - u[a]) / counts[n]);
+            *w += (p.1 - *w) / counts[n];
+            out.need[n * colors..][..colors].iter_mut().zip(need).for_each(|(a, b)| *a += b);
+        }
+        out
+    }
+
+    fn of(&self, i: usize) -> &[f32] {
+        &self.need[i * self.colors..][..self.colors]
+    }
+}
+
+struct Search {
+    fine: Spots,
+    coarse: Spots,
+    colors: usize,
     container: Container,
-    level: f64,
     total: f64,
 }
 
-impl<'a> Search<'a> {
-    fn new(demand: &'a Demand, container: Container, total: f64) -> Self {
-        let level = container.fill_height(total).unwrap_or(container.height);
-        let bin = |z: f64| ((container.volume_below(z) / total * BINS as f64) as usize).min(BINS - 1) as u8;
-        let r = Contents::radius(&container);
-        let step = (total / 8000.0).cbrt();
-        let (n, m) = ((2.0 * r / step).ceil() as usize, (level / step).ceil() as usize);
-        let axis = |i: usize, n: usize, len: f64| (i as f64 + 0.5) / n as f64 * len;
-        let filling = (0..n * n * m)
-            .map(|i| [axis(i % n, n, 2.0 * r) - r, axis(i / n % n, n, 2.0 * r) - r, axis(i / n / n, m, level)])
-            .filter(|p| p[0].hypot(p[1]) <= container.radius_at(p[2]))
-            .collect();
-        Self { bins: demand.origins.iter().map(|o| bin(o[2])).collect(), demand, filling, container, level, total }
+impl Search {
+    fn new(demand: &Demand, container: Container, total: f64) -> Self {
+        let colors = demand.colors.len();
+        let fine = Spots::new(colors, GRID, demand.origins.iter().enumerate().map(|(i, o)| {
+            let r = container.radius_at(o[2]).max(o[0].hypot(o[1]));
+            (([o[0] / r, o[1] / r], (container.volume_below(o[2]) / total).min(1.0)), demand.of(i))
+        }));
+        let coarse = Spots::new(colors, COARSE, fine.points.iter().enumerate().map(|(i, p)| (*p, fine.of(i))));
+        Self { fine, coarse, colors, container, total }
     }
 
-    /// Couleur reçue par chaque particule.
-    fn paint(&self, plan: &Plan) -> Vec<u8> {
-        let mut by_bin = [0u8; BINS];
-        let mut start = 0;
-        for &(color, end) in &plan.layers {
-            by_bin[start..end].fill(color as u8);
-            start = end;
+    /// Volume présent après chaque versement (mm³).
+    fn volumes(&self, pours: &[Pour]) -> Vec<f64> {
+        let mut after = self.total;
+        let mut out = vec![0.0; pours.len()];
+        for (slot, p) in out.iter_mut().zip(pours).rev() {
+            *slot = after;
+            after *= 1.0 - p.share;
         }
-        (0..self.bins.len())
-            .into_par_iter()
-            .map(|i| {
-                let o = self.demand.origins[i];
-                let last = plan.pours.iter().rev().find(|p| reach(p.shape, p.at, self.level, o) <= p.limit);
-                last.map_or(by_bin[self.bins[i] as usize], |p| p.color as u8)
-            })
-            .collect()
+        out
+    }
+
+    fn deposits(&self, pours: &[Pour]) -> Vec<Deposit> {
+        pours.iter().zip(self.volumes(pours)).map(|(p, after)| Deposit::new(&self.container, p.at, p.share, after, p.shape)).collect()
+    }
+
+    /// Remonte les versements, du dernier au premier : rang de celui qui a apporté ce point, ou
+    /// tranche d'où il vient dans les couches.
+    fn trace(deposits: &[Deposit], mut p: Reduced) -> Source {
+        for (i, d) in deposits.iter().enumerate().rev() {
+            match d.undo(p) {
+                Some(q) => p = q,
+                None => return Source::Pour(i),
+            }
+        }
+        Source::Layer(((p.1 * BINS as f64) as usize).min(BINS - 1))
     }
 
     fn value(&self, plan: &Plan) -> f64 {
-        let ids = self.paint(plan);
-        let met: f64 = ids.iter().enumerate().map(|(i, &c)| self.demand.of(i)[c as usize] as f64).sum();
+        let deposits = self.deposits(&plan.pours);
+        let by_bin = bins(&plan.layers);
+        let met: f64 = (0..self.fine.points.len())
+            .into_par_iter()
+            .map(|i| {
+                let c = match Self::trace(&deposits, self.fine.points[i]) {
+                    Source::Pour(n) => plan.pours[n].color,
+                    Source::Layer(b) => by_bin[b],
+                };
+                self.fine.of(i)[c] as f64
+            })
+            // Somme par paquets fixes : même résultat à chaque exécution.
+            .collect::<Vec<f64>>()
+            .iter()
+            .sum();
         met - LAYER_COST * plan.layers.len() as f64 - POUR_COST * plan.pours.len() as f64
     }
 
     /// Meilleures couches sous des versements donnés : seules comptent les particules restantes.
     fn layers(&self, pours: &[Pour]) -> Vec<(usize, usize)> {
-        let n = self.demand.colors.len();
-        let mut gain = vec![vec![0.0f64; n]; BINS];
-        for (i, o) in self.demand.origins.iter().enumerate() {
-            if !pours.iter().any(|p| reach(p.shape, p.at, self.level, *o) <= p.limit) {
-                gain[self.bins[i] as usize].iter_mut().zip(self.demand.of(i)).for_each(|(g, v)| *g += *v as f64);
+        let deposits = self.deposits(pours);
+        let mut gain = vec![vec![0.0f64; self.colors]; BINS];
+        for (i, p) in self.fine.points.iter().enumerate() {
+            if let Source::Layer(b) = Self::trace(&deposits, *p) {
+                gain[b].iter_mut().zip(self.fine.of(i)).for_each(|(g, v)| *g += *v as f64);
             }
         }
         best_layers(&gain, THINNEST, LAYER_COST)
     }
 
-    /// Versement qui améliore le plus la note, posé après les autres.
-    fn best_pour(&self, plan: &Plan) -> Option<(f64, Pour)> {
-        let ids = self.paint(plan);
-        let have: Vec<f32> = ids.iter().enumerate().map(|(i, &c)| self.demand.of(i)[c as usize]).collect();
-        let r = self.container.radius_at(self.level);
+    /// Part du total qui reste aux couches.
+    fn rest(pours: &[Pour]) -> f64 {
+        pours.iter().map(|p| 1.0 - p.share).product()
+    }
+
+    /// Versement à ajouter après les autres pour approcher le mieux le souhait.
+    fn best_pour(&self, plan: &Plan) -> Option<Pour> {
+        // Le contenu actuel, lu dans une grille : il garde ses proportions quand on verse dessus.
+        let deposits = self.deposits(&plan.pours);
+        let by_bin = bins(&plan.layers);
+        let grid: Vec<u8> = (0..GRID.iter().product::<usize>())
+            .into_par_iter()
+            .map(|i| {
+                let c = [i % GRID[0], i / GRID[0] % GRID[1], i / GRID[0] / GRID[1]];
+                let c = [0, 1, 2].map(|a| (c[a] as f64 + 0.5) / GRID[a] as f64);
+                let u = [2.0 * c[0] - 1.0, 2.0 * c[1] - 1.0];
+                let r = u[0].hypot(u[1]).max(1.0);
+                match Self::trace(&deposits, (u.map(|v| v / r), c[2])) {
+                    Source::Pour(n) => plan.pours[n].color as u8,
+                    Source::Layer(b) => by_bin[b] as u8,
+                }
+            })
+            .collect();
+        let largest = LARGEST.min(1.0 - LEAST_LAYERS / Self::rest(&plan.pours));
+        if largest <= SMALLEST {
+            return None;
+        }
         let around = |center: [f64; 2], step: f64, n: i32| {
-            (-n..=n).flat_map(move |j| (-n..=n).map(move |i| [center[0] + i as f64 * step, center[1] + j as f64 * step])).filter(|p| p[0].hypot(p[1]) <= 0.97 * r)
+            (-n..=n).flat_map(move |j| (-n..=n).map(move |i| [center[0] + i as f64 * step, center[1] + j as f64 * step])).filter(|p| p[0].hypot(p[1]) <= 0.97)
         };
-        let ratio = (LARGEST / SMALLEST).powf(1.0 / (VOLUMES - 1) as f64);
-        let coarse: Vec<f64> = (0..VOLUMES).map(|i| self.total * SMALLEST * ratio.powi(i as i32)).collect();
-        let step = r / 6.0;
-        let both = [PourShape::Column, PourShape::Puddle];
-        let start: Vec<_> = around([0.0; 2], step, 6).flat_map(|at| both.map(|s| (at, s))).collect();
-        let mut best = self.try_pours(&have, &start, &coarse)?;
+        const STEP: f64 = 1.0 / 6.0;
+        let ratio = (largest / SMALLEST).powf(1.0 / (VOLUMES - 1) as f64);
+        let shares: Vec<f64> = (0..VOLUMES).map(|i| SMALLEST * ratio.powi(i as i32)).collect();
+        let places: Vec<_> = around([0.0; 2], STEP, 6).collect();
+        let mut best = self.try_pours(&grid, &places, &shares, &[PourShape::Column, PourShape::Puddle])?;
         // Puis de plus en plus fin autour du meilleur.
         for k in 1..=3 {
-            let close: Vec<_> = around(best.1.at, step / 2f64.powi(k), 1).map(|at| (at, best.1.shape)).collect();
+            let places: Vec<_> = around(best.1.at, STEP / 2f64.powi(k), 1).collect();
             let f = ratio.powf(0.5f64.powi(k));
-            let volumes: Vec<f64> = [1.0 / f, 1.0, f].iter().map(|x| (best.1.volume * x).clamp(self.total * SMALLEST, self.total * LARGEST)).collect();
-            if let Some(b) = self.try_pours(&have, &close, &volumes).filter(|b| b.0 > best.0) {
+            let shares = [1.0 / f, 1.0, f].map(|x| (best.1.share * x).clamp(SMALLEST, largest));
+            if let Some(b) = self.try_pours(&grid, &places, &shares, &[best.1.shape]).filter(|b| b.0 > best.0) {
                 best = b;
             }
         }
-        Some(best)
+        Some(best.1)
     }
 
-    /// `volumes` est croissant.
-    fn try_pours(&self, have: &[f32], places: &[([f64; 2], PourShape)], volumes: &[f64]) -> Option<(f64, Pour)> {
-        let n = self.demand.colors.len();
-        places
-            .par_iter()
-            .map(|&(at, shape)| {
-                let mut far: Vec<f64> = self.filling.iter().map(|&p| reach(shape, at, self.level, p)).collect();
-                far.sort_unstable_by(f64::total_cmp);
-                let limits: Vec<f64> = volumes.iter().map(|v| far[((v / self.total * far.len() as f64) as usize).min(far.len() - 1)]).collect();
-                let mut gain = vec![0.0f64; volumes.len() * n];
-                for (i, o) in self.demand.origins.iter().enumerate() {
-                    let d = reach(shape, at, self.level, *o);
-                    if d <= *limits.last().unwrap() {
-                        let v = limits.partition_point(|l| *l < d);
-                        self.demand.of(i).iter().enumerate().for_each(|(c, w)| gain[v * n + c] += (w - have[i]) as f64);
+    fn try_pours(&self, grid: &[u8], places: &[[f64; 2]], shares: &[f64], shapes: &[PourShape]) -> Option<(f64, Pour)> {
+        let kinds: Vec<(PourShape, f64, Deposit)> =
+            shapes.iter().flat_map(|&s| shares.iter().map(move |&q| (s, q))).map(|(s, q)| (s, q, Deposit::new(&self.container, [0.0; 2], q, self.total, s))).collect();
+        (0..kinds.len() * places.len())
+            .into_par_iter()
+            .map(|n| {
+                let ((shape, share, deposit), at) = (&kinds[n / places.len()], places[n % places.len()]);
+                let deposit = deposit.moved(at);
+                let (mut kept, mut inside) = (0.0f64, vec![0.0f64; self.colors]);
+                for (i, p) in self.coarse.points.iter().enumerate() {
+                    let need = self.coarse.of(i);
+                    match deposit.undo(*p) {
+                        Some(q) => kept += need[grid[cell(q, GRID)] as usize] as f64,
+                        None => inside.iter_mut().zip(need).for_each(|(a, b)| *a += *b as f64),
                     }
                 }
-                for i in n..gain.len() {
-                    gain[i] += gain[i - n];
-                }
-                let i = (0..gain.len()).max_by(|&a, &b| gain[a].total_cmp(&gain[b])).unwrap();
-                (gain[i], Pour { color: i % n, at, volume: volumes[i / n], shape, limit: limits[i / n] })
+                let color = (0..self.colors).max_by(|&a, &b| inside[a].total_cmp(&inside[b])).unwrap();
+                (kept + inside[color], Pour { color, at, share: *share, shape: *shape })
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
     }
@@ -364,6 +439,9 @@ impl<'a> Search<'a> {
     fn improve(&self, mut plan: Plan, max_pours: usize) -> (f64, Plan) {
         let mut value = self.value(&plan);
         let mut keep = |plan: &mut Plan, next: Plan| {
+            if Self::rest(&next.pours) < 0.999 * LEAST_LAYERS {
+                return false;
+            }
             let v = self.value(&next);
             let better = v > value + 1e-4;
             if better {
@@ -371,20 +449,20 @@ impl<'a> Search<'a> {
             }
             better
         };
-        loop {
+        // Chaque tour doit améliorer la note ; la borne évite de courir après des miettes.
+        for _ in 0..8 {
             let mut changed = false;
             if plan.pours.len() < max_pours
-                && let Some((_, p)) = self.best_pour(&plan)
+                && let Some(p) = self.best_pour(&plan)
             {
                 let mut next = plan.clone();
                 next.pours.push(p);
+                next.layers = self.layers(&next.pours);
                 changed |= keep(&mut plan, next);
             }
             // Chaque versement est retiré puis replacé au mieux, compte tenu des autres.
-            for i in 0..plan.pours.len() {
-                if i >= plan.pours.len() {
-                    break;
-                }
+            let mut i = 0;
+            while i < plan.pours.len() {
                 let mut next = plan.clone();
                 next.pours.remove(i);
                 next.layers = self.layers(&next.pours);
@@ -392,18 +470,48 @@ impl<'a> Search<'a> {
                     changed = true;
                     continue;
                 }
-                if let Some((_, p)) = self.best_pour(&next) {
+                if let Some(p) = self.best_pour(&next) {
                     next.pours.push(p);
+                    next.layers = self.layers(&next.pours);
                     changed |= keep(&mut plan, next);
+                }
+                i += 1;
+            }
+            // Puis ajusté sur place : déplacer un versement déplace tout ce qui a été versé avant.
+            for i in 0..plan.pours.len() {
+                for (dx, dy, f) in [(0.08, 0.0, 1.0), (-0.08, 0.0, 1.0), (0.0, 0.08, 1.0), (0.0, -0.08, 1.0), (0.0, 0.0, 1.2), (0.0, 0.0, 1.0 / 1.2)] {
+                    let mut next = plan.clone();
+                    let p = &mut next.pours[i];
+                    p.at = [p.at[0] + dx, p.at[1] + dy];
+                    p.share = (p.share * f).clamp(SMALLEST, LARGEST);
+                    if p.at[0].hypot(p.at[1]) <= 0.97 {
+                        changed |= keep(&mut plan, next);
+                    }
                 }
             }
             let next = Plan { layers: self.layers(&plan.pours), pours: plan.pours.clone() };
             changed |= keep(&mut plan, next);
             if !changed {
-                return (value, plan);
+                break;
             }
         }
+        (value, plan)
     }
+}
+
+enum Source {
+    Pour(usize),
+    Layer(usize),
+}
+
+/// Couleur de chaque tranche.
+fn bins(layers: &[(usize, usize)]) -> [usize; BINS] {
+    let (mut out, mut start) = ([0; BINS], 0);
+    for &(color, end) in layers {
+        out[start..end].fill(color);
+        start = end;
+    }
+    out
 }
 
 /// Découpage optimal de tranches en couches d'au moins `thinnest` tranches. `gain[b][c]` : note de
@@ -448,6 +556,7 @@ pub fn find(map: &SurfaceMap, links: &Links, wished: &[Option<u8>], container: &
         return None;
     }
     let search = Search::new(&demand, *container, total);
+
     // Partir des seules couches mène parfois à une impasse : on part aussi de chaque couleur unie.
     let mut starts = vec![Plan { layers: search.layers(&[]), pours: vec![] }];
     starts.extend((0..demand.colors.len().min(4)).map(|c| Plan { layers: vec![(c, BINS)], pours: vec![] }));
@@ -459,7 +568,10 @@ pub fn find(map: &SurfaceMap, links: &Links, wished: &[Option<u8>], container: &
         Layer { color: demand.colors[c], parts }
     });
     let round = |v: f64, unit: f64| (v / unit).round() * unit;
-    let edits = plan.pours.iter().map(|p| Edit::Pour { color: demand.colors[p.color], at: p.at.map(|v| round(v, 0.5)), volume: round(p.volume, 100.0).max(100.0), shape: p.shape });
+    let edits = plan.pours.iter().zip(search.volumes(&plan.pours)).map(|(p, after)| {
+        let surface = container.radius_at(container.fill_height(after).unwrap_or(container.height));
+        Edit::Add { color: demand.colors[p.color], at: p.at.map(|v| round(v * surface, 0.5)), volume: round(p.share * after, 100.0).max(100.0), shape: p.shape }
+    });
     Some(Recipe { layers: layers.collect(), edits: edits.collect() })
 }
 
@@ -538,7 +650,7 @@ mod tests {
         let mut design = Design {
             colors: vec![[0; 3]; 3],
             layers: vec![Layer { color: 0, parts: 1.0 }, Layer { color: 1, parts: 1.0 }],
-            edits: vec![Edit::Pour { color: 2, at: [15.0, 0.0], volume: 0.15 * total, shape: PourShape::Column }],
+            edits: vec![Edit::Add { color: 2, at: [15.0, 0.0], volume: 0.15 * total, shape: PourShape::Column }],
             wish: vec![],
         };
         let wished = links.seen(&map.ids(Builder::default().build(&cup, total, &design)));

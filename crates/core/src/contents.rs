@@ -1,6 +1,6 @@
 //! Couleurs présentes dans le contenant avant la coulée, sous forme de volume.
 
-use crate::{Container, Edit, Layer, PourShape, layer_volumes};
+use crate::{Container, Deposit, Edit, Layer, PourShape, layer_volumes};
 use rayon::prelude::*;
 
 const DIM: [usize; 3] = [128, 128, 256];
@@ -13,6 +13,9 @@ pub struct Contents {
     container: Container,
     /// Hauteur de silicone (mm).
     level: f64,
+    /// Silicone présent, et volume une fois tout versé (mm³).
+    volume: f64,
+    full: f64,
 }
 
 impl Contents {
@@ -29,13 +32,19 @@ impl Contents {
                 height(top)
             })
             .collect();
-        let mut out = Self { ids: vec![0; SLICE * DIM[2]], container: *container, level: height(total) };
+        let mut out = Self { ids: vec![0; SLICE * DIM[2]], container: *container, level: height(total), volume: total, full: total };
         let last = layers.last().map_or(0, |l| l.color);
         for (k, slice) in out.ids.chunks_mut(SLICE).enumerate() {
             let z = (k as f64 + 0.5) / DIM[2] as f64 * container.height;
             slice.fill(tops.iter().position(|&t| z < t).map_or(last, |i| layers[i].color));
         }
         out
+    }
+
+    /// Annonce le volume final, versements à venir compris.
+    pub(crate) fn within(mut self, full: f64) -> Self {
+        self.full = full;
+        self
     }
 
     /// Demi-largeur de la boîte couverte.
@@ -142,10 +151,47 @@ impl Contents {
 
     pub fn apply(&mut self, edit: &Edit) {
         match edit {
+            Edit::Add { color, at, volume, shape } => self.add(*color, *at, *volume, *shape),
             Edit::Pour { color, at, volume, shape } => self.pour(*color, *at, *volume, *shape),
             Edit::Brush { color, radius, points } => self.brush(*color, *radius, points),
             Edit::Stir { radius, depth, points } => self.stir(*radius, *depth, points),
         }
+    }
+
+    fn add(&mut self, color: u8, at: [f64; 2], volume: f64, shape: PourShape) {
+        let c = self.container;
+        let height = |v: f64| c.fill_height(v.clamp(0.0, c.volume())).unwrap_or(c.height);
+        let before = self.clone();
+        self.volume += volume;
+        if (self.volume / self.full - 1.0).abs() < 1e-9 {
+            self.volume = self.full; // arrondi des sommes
+        }
+        self.level = height(self.volume);
+        let top = c.radius_at(self.level);
+        let deposit = Deposit::new(&c, at.map(|v| v / top), volume / self.volume, self.volume, shape);
+        let (r, d, level, after) = (Self::radius(&c), self.cell(), self.level, self.volume);
+        self.ids.par_chunks_mut(SLICE).enumerate().for_each(|(k, slice)| {
+            let z = (k as f64 + 0.5) * d[2];
+            if z > level + 1.5 * d[2] {
+                return;
+            }
+            let z = z.min(level);
+            let wall = c.radius_at(z);
+            let (share, below) = deposit.slice(c.volume_below(z) / after);
+            let from = height(below * before.volume);
+            let old = c.radius_at(from);
+            for (n, id) in slice.iter_mut().enumerate() {
+                let p = [(n % DIM[0]) as f64, (n / DIM[0]) as f64];
+                let p = [(p[0] + 0.5) * d[0] - r, (p[1] + 0.5) * d[1] - r];
+                let far = p[0].hypot(p[1]);
+                // Un peu au-delà de la paroi, pour les voxels à cheval.
+                if far > wall + 1.5 * d[0] {
+                    continue;
+                }
+                let u = p.map(|v| v / wall.max(far));
+                *id = deposit.before(u, share).map_or(color, |v| before.id_at([v[0] * old, v[1] * old, from]));
+            }
+        });
     }
 
     /// Le volume demandé est respecté même contre la paroi : la forme s'étend ailleurs.
@@ -180,7 +226,15 @@ impl Contents {
         let segments: Vec<[[f64; 3]; 2]> =
             if points.len() == 1 { vec![[first; 2]] } else { points.windows(2).map(|w| [w[0], w[1]]).collect() };
         let bound = |f: fn(f64, f64) -> f64, m: f64| [0, 1, 2].map(|a| points.iter().map(|p| p[a]).fold(first[a], f) + m);
-        self.rewrite(bound(f64::min, -radius), bound(f64::max, radius), |p| {
+        // Le trait a été dessiné dans le gobelet plein : s'il reste à verser, il est plus bas, avec
+        // les couches, et remontera avec elles.
+        let ratio = self.volume / self.full;
+        let c = self.container;
+        let lift = |z: f64, by: f64| if by == 1.0 { z } else { c.fill_height((c.volume_below(z) * by).min(c.volume())).unwrap_or(z) };
+        let (mut lo, mut hi) = (bound(f64::min, -radius), bound(f64::max, radius));
+        (lo[2], hi[2]) = (lift(lo[2], ratio), lift(hi[2], ratio));
+        self.rewrite(lo, hi, |p| {
+            let p = [p[0], p[1], lift(p[2], 1.0 / ratio)];
             segments.iter().any(|&[a, b]| distance2(p, a, b) <= radius * radius).then_some(color)
         });
     }
@@ -278,6 +332,19 @@ mod tests {
         let v = c.volumes(3, TOTAL);
         assert!((v.iter().sum::<f64>() - TOTAL).abs() < 1e-6);
         assert!((v[1] / 100_000.0 - 1.0).abs() < 0.02, "{v:?}");
+    }
+
+    #[test]
+    fn added_silicone_has_the_requested_volume() {
+        for shape in [PourShape::Puddle, PourShape::Column] {
+            for (at, volume) in [([12.0, 5.0], 10_000.0), ([34.0, 0.0], 20_000.0), ([0.0, 0.0], 60_000.0)] {
+                let mut c = Contents::from_layers(&CUP, &[Layer { color: 0, parts: 1.0 }], TOTAL - volume).within(TOTAL);
+                c.apply(&Edit::Add { color: 1, at, volume, shape });
+                let v = c.volumes(2, TOTAL)[1];
+                assert!((v / volume - 1.0).abs() < 0.02, "{shape:?} {at:?} : {v}");
+                assert!((c.level() - CUP.fill_height(TOTAL).unwrap()).abs() < 1e-9);
+            }
+        }
     }
 
     #[test]

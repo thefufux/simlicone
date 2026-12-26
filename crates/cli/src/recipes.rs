@@ -49,7 +49,7 @@ pub fn run(cast: &Cast, judge: Option<&Cast>, pours: usize) -> Result<(), String
     let points = &cast.samples.points;
     let reach = points.iter().map(|[p, _]| p[0].hypot(p[1])).fold(0.0, f64::max);
     let layer = |color| Layer { color, parts: 1.0 };
-    let known = (vec![layer(0), layer(1), layer(0)], vec![Edit::Pour { color: 2, at: [12.0, 8.0], volume: 0.12 * cast.total, shape: PourShape::Column }]);
+    let known = (vec![layer(0), layer(1), layer(0)], vec![Edit::Add { color: 2, at: [12.0, 8.0], volume: 0.12 * cast.total, shape: PourShape::Column }]);
     // Motif vu sur la coulée elle-même, puis motifs dessinés, indépendants de toute coulée.
     let seen = cast.links.seen(&cast.map.ids(&cast.contents(&known.0, &known.1)));
     type Paint = fn([f64; 3], [f64; 3], f64) -> Option<u8>;
@@ -77,7 +77,7 @@ pub fn run(cast: &Cast, judge: Option<&Cast>, pours: usize) -> Result<(), String
         let layers: Vec<String> = r.layers.iter().map(|l| format!("{}x{:.1}", l.color, l.parts)).collect();
         println!("    couches {}", layers.join(" "));
         for e in &r.edits {
-            if let Edit::Pour { color, at, volume, shape } = e {
+            if let Edit::Add { color, at, volume, shape } = e {
                 println!("    {shape:?} {color} en ({:.1}, {:.1}), {:.1} ml", at[0], at[1], volume / 1e3);
             }
         }

@@ -3,7 +3,7 @@
 //! d'origine et sans refaire la simulation.
 
 use serde::{Deserialize, Serialize};
-use simlicone_core::{Container, Design, Method, Silicone};
+use simlicone_core::{Container, Design, Edit, Method, Silicone};
 use simlicone_geometry::{Mesh, Up};
 use simlicone_sim::surface::SurfaceMap;
 use std::fs::File;
@@ -12,7 +12,8 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 
 pub const EXTENSION: &str = "simlicone";
-const VERSION: u32 = 1;
+/// 2 : versements qui s'ajoutent (`Edit::Add`). Un projet sans eux reste en version 1, lisible partout.
+const VERSION: u32 = 2;
 /// Garde-fou contre un fichier abîmé qui annoncerait une taille absurde.
 const MAX_ENTRY: u64 = 1 << 30;
 
@@ -171,7 +172,7 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Res
 impl Project<'_> {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let head = Head {
-            version: VERSION,
+            version: if self.design.edits.iter().any(|e| matches!(e, Edit::Add { .. })) { VERSION } else { 1 },
             piece: self.name.into(),
             settings: self.settings.clone(),
             design: self.design.clone(),
@@ -283,7 +284,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use simlicone_core::{Edit, Layer, PourShape, Wish};
+    use simlicone_core::{Layer, PourShape, Wish};
     use std::path::PathBuf;
 
     pub fn folder(name: &str) -> PathBuf {
@@ -313,6 +314,7 @@ pub mod tests {
             layers: vec![Layer { color: 1, parts: 0.7 }],
             edits: vec![
                 Edit::Pour { color: 0, at: [0.1, 0.2], volume: 1234.5, shape: PourShape::Puddle },
+                Edit::Add { color: 1, at: [-0.1, 1.0 / 7.0], volume: 5000.5, shape: PourShape::Column },
                 Edit::Stir { radius: 3.0, depth: 0.9, points: vec![[0.0, 0.1], [2.0 / 3.0, 5.0]] },
             ],
             wish: vec![

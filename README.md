@@ -42,11 +42,11 @@ cargo run --release -p simlicone
    Des préréglages remplissent le contenant et le silicone. « Ajouter… » crée les tiens, disponibles dans tous tes projets. Les dimensions fournies sont indicatives : mesure ton contenant.
 3. Composer les couleurs du contenant. La pièce se met à jour en direct, sans nouveau calcul :
    - **Couches** : couleur, proportion et ordre.
-   - **Verser** : déposer un volume précis à un endroit, en colonne ou en tache.
+   - **Verser** : ajouter un volume précis à un endroit, en colonne ou en tache. Il écarte le silicone en place et fait monter le niveau.
    - **Pinceau** : peindre dans le volume, sur une coupe de côté ou à plat.
    - **Bâtonnet** : tracer un trajet qui étire et marbre les couleurs.
 
-Ctrl+Z annule, Ctrl+Y rétablit. La liste « Couleurs à préparer » donne le volume et la masse de chaque couleur, retouches comprises. Une couleur déposée remplace celle qui se trouvait là : le volume total ne change pas.
+Ctrl+Z annule, Ctrl+Y rétablit. La liste « Couleurs à préparer » donne le volume et la masse de chaque couleur, retouches comprises. Le volume total est fixé par la pièce et la marge : ce que tu verses est retiré des couches, qui gardent leurs proportions. Dans un ancien projet, les versements marqués d'un astérisque remplacent encore la couleur en place ; le projet garde ainsi son aspect.
 
 ### Partir du résultat souhaité
 
@@ -54,7 +54,7 @@ Au lieu de composer le contenant, tu peux peindre la pièce que tu veux :
 
 1. Dans l'onglet **Résultat souhaité**, peins la pièce au clic gauche (clic droit pour tourner). Une zone laissée grise est libre : moins tu en demandes, plus la recette a de chances d'être fidèle.
 2. Calcule la coulée si ce n'est pas déjà fait : la recette dépend du trajet du silicone, donc du contenant, du silicone et du versement choisis.
-3. **Trouver la recette** remplace le contenu du contenant par des couches, puis des colonnes et des taches dans l'ordre affiché (volume et position). Ctrl+Z rend l'ancien contenu. Ces dépôts remplacent la couleur en place, ils ne s'ajoutent pas : la recette décrit le contenu à obtenir. Pour les quantités à préparer, fie-toi à « Couleurs à préparer ».
+3. **Trouver la recette** remplace le contenu du contenant par des couches, puis des colonnes et des taches dans l'ordre affiché (volume et position). Ctrl+Z rend l'ancien contenu. Suis les volumes affichés : d'abord les couches, puis chaque versement au point indiqué. La façon dont un versement écarte le reste est un modèle géométrique, pas un calcul d'écoulement : le vrai geste sera moins net.
 4. Compare avec **Pièce démoulée**. Le logiciel affiche la part de la zone peinte qui a la bonne couleur, au total et par couleur. Ce score suit tes retouches.
 
 Si le score est bas, change le versement (mode, point, durée), recalcule, puis relance la recherche. Les grandes zones sortent bien ; un texte ou un logo précis, en général non. Le dessus de la coulée est la face la moins fiable. Le score vaut pour le calcul, pas pour une vraie coulée.

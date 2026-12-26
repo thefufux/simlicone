@@ -12,6 +12,9 @@ La couleur n'influence pas l'écoulement : on simule une fois, chaque particule 
 
 ## Couleurs
 - `Design` (`core`) = palette + couches + liste de retouches (`Edit`), rejouées dans l'ordre par `Builder`, qui garde les étapes récentes pour annuler vite. `Contents` est le volume d'indices obtenu.
+- `Edit::Add` ajoute du silicone : `Deposit` (`core`) écarte celui en place dans sa tranche et le fait monter, volumes conservés. Modèle géométrique, pas une simulation. Le total reste fixé : l'ajout est retiré des couches, et `squeeze` réduit les versements au-delà de 95 %.
+- `Edit::Pour` est l'ancien versement, qui remplace la couleur : ne plus en créer, mais le garder pour les anciens projets.
+- Un trait de pinceau fait avant un versement est abaissé d'autant (`Contents::full`), pour remonter avec les couches.
 - `Editor` (`app`) ne dépend pas du rendu : ses tests rejouent de vrais gestes de souris sans GPU.
 - Le bâtonnet dérive d'une fonction de courant (volumes conservés) ; il ne simule pas le silicone.
 
@@ -24,15 +27,15 @@ La couleur n'influence pas l'écoulement : on simule une fois, chaque particule 
 ## Résultat souhaité (`recipe.rs` dans `sim`, `wish.rs` dans `app`)
 - Aucune simulation inverse : les points peints reportent leur demande sur l'origine des particules voisines, et la note d'un contenant est une somme par particule. Couches par programmation dynamique, versements un par un puis replacés.
 - `Design.wish` est dans le repère du fichier de la pièce (`Placement` fait le passage au moule) ; il ne change jamais `Contents`. Une nouvelle pièce l'efface, historique compris.
-- `reach` (`recipe.rs`) et `Contents::pour` mesurent la même forme : les modifier ensemble. Le score affiché vient du vrai `Contents`, pas de la note.
-- Les versements suivent la règle de `Contents::pour` (remplacer, volume total constant) : à la main, verser déplace le silicone et ajoute du volume. Non modélisé.
+- La recherche et `Contents::add` utilisent le même `Deposit`. Le score affiché vient du vrai `Contents`, pas de la note.
+- `Pour.share` (`recipe.rs`) est la part du silicone présent une fois versé : verser ensuite réduit son volume sans déformer le reste. `COARSE` sert à trier les versements, `GRID` à noter : sans la première, une recherche prend jusqu'à 44 s au lieu de 5.
 - Poids d'une couleur : aire^-0,75 au total. À 0,5, une petite tache est ignorée ; à 1, le fond se dégrade.
 - L'aperçu affiche les points de surface comme des particules, par `pattern` ; la teinte libre est la dernière de la palette.
-- Mesuré (exemple, incliné, recette trouvée en Normale puis jugée en Fine) : moitiés 95 à 96 %, tache dessous 89 %, disque dessous 83 %, disque dessus 58 %. Sur sa propre maille, une recette obtient 81 à 97 % : ce chiffre seul est flatteur. Retourné, Brouillon et Normale ne s'accordent pas (53 % sur deux moitiés en x).
+- Mesuré (exemple, incliné, recette trouvée en Normale puis jugée en Fine) : moitiés 88 à 93 %, tache dessous 89 %, disque dessous 84 %, disque dessus 62 %. Avec les anciens versements, qui remplaçaient la couleur, les moitiés montaient à 95 %, mais la recette n'était pas versable. Sur sa propre maille, une recette obtient 80 à 96 % : ce chiffre seul est flatteur. Retourné, Brouillon et Normale ne s'accordent pas (53 % sur deux moitiés en x).
 - Mesurer : `--out` une fois par maille, puis `--recette dossier --note autre --dx-note maille`, sans refaire la coulée.
 
 ## Projets et exports
-- `project.rs` (`app`) : `.simlicone` = zip (JSON + tableaux binaires). Tout champ ajouté au JSON doit garder les anciens fichiers lisibles (`serde(default)`) ou augmenter `VERSION`. `load` valide tout ce qu'il lit.
+- `project.rs` (`app`) : `.simlicone` = zip (JSON + tableaux binaires). Tout champ ajouté au JSON doit garder les anciens fichiers lisibles (`serde(default)`) ou augmenter `VERSION`. Un projet sans `Edit::Add` reste écrit en version 1. `load` valide tout ce qu'il lit.
 - `export.rs` : maillage affiné puis coloré par `SurfaceMap::color`.
 - L'état « modifié » vient de la comparaison avec `Saved` : y ajouter tout nouveau réglage enregistré.
 

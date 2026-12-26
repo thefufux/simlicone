@@ -1,6 +1,7 @@
 # Simlicone
 
-[!WARNING] This application is entirely vibecoded
+> [!WARNING]
+> This application is entirely vibecoded
 
 ## Description
 

@@ -679,25 +679,46 @@ impl App {
         rect
     }
 
+    fn angle_buttons(&mut self, ui: &mut egui::Ui, labels: [&str; 3]) {
+        for label in labels {
+            if ui.button(label).clicked() {
+                self.cameras[0].pitch = match label {
+                    "Dessus" => 1.35,
+                    "Côté" => 0.05,
+                    _ => -1.35,
+                };
+            }
+        }
+    }
+
     fn result_panel(&mut self, ui: &mut egui::Ui) {
+        // Trois onglets et trois boutons ne tiennent pas sur une ligne dans une petite fenêtre.
+        let narrow = ui.available_width() < 600.0;
+        let heading = |text: &str| if narrow { RichText::new(text).size(13.5) } else { RichText::new(text).heading() };
         ui.horizontal(|ui| {
             if self.film.is_none() && self.view == View::Film && self.job.is_none() {
                 self.view = View::Part;
             }
-            ui.selectable_value(&mut self.view, View::Wish, RichText::new("Résultat souhaité").heading())
+            ui.selectable_value(&mut self.view, View::Wish, heading("Résultat souhaité"))
                 .on_hover_text("Peins la pièce que tu veux : le logiciel cherche quoi verser.");
-            ui.selectable_value(&mut self.view, View::Part, RichText::new("Pièce démoulée").heading());
-            if self.film.is_some() {
-                ui.selectable_value(&mut self.view, View::Film, RichText::new("Coulée").heading());
+            ui.selectable_value(&mut self.view, View::Part, heading("Pièce démoulée"));
+            // Toujours visible : sans cela, on croirait l'animation supprimée.
+            let film = egui::Button::selectable(self.view == View::Film, heading("Coulée"));
+            let hint = if self.outcome.is_some() {
+                "L'animation n'est pas enregistrée dans le projet : recalcule la coulée pour la revoir."
+            } else {
+                "Calcule d'abord la coulée pour voir son animation."
+            };
+            if ui.add_enabled(self.film.is_some(), film).on_disabled_hover_text(hint).clicked() {
+                self.view = View::Film;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (label, pitch) in [("Dessous", -1.35), ("Côté", 0.05), ("Dessus", 1.35)] {
-                    if ui.button(label).clicked() {
-                        self.cameras[0].pitch = pitch;
-                    }
-                }
-            });
+            if !narrow {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.angle_buttons(ui, ["Dessous", "Côté", "Dessus"]));
+            }
         });
+        if narrow {
+            ui.horizontal(|ui| self.angle_buttons(ui, ["Dessus", "Côté", "Dessous"]));
+        }
         if self.view == View::Wish {
             self.wish_view(ui);
             return;
@@ -732,7 +753,7 @@ impl App {
 
     fn score_ui(&self, ui: &mut egui::Ui) {
         let Some(score) = &self.score else { return };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("{:.0} % de la zone peinte a la bonne couleur.", score.total() * 100.0));
             if score.colors.len() > 1 {
                 for &(c, right, all) in &score.colors {
@@ -747,7 +768,7 @@ impl App {
 
     fn wish_view(&mut self, ui: &mut egui::Ui) {
         ui.label(muted("Clic gauche : peindre. Clic droit : tourner. Une zone grise est libre.".into()));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.editor.swatches(ui, !self.painter.erase) {
                 self.painter.erase = false;
             }
@@ -765,12 +786,13 @@ impl App {
         });
         self.score_ui(ui);
         let top = self.painter.top_share() > 0.5;
-        let size = ui.available_size() - egui::vec2(0.0, if top { 64.0 } else { 38.0 });
+        let rows = if ui.available_width() < 600.0 { 2.0 } else { 1.0 };
+        let size = ui.available_size() - egui::vec2(0.0, 38.0 * rows + if top { 26.0 * rows } else { 0.0 });
         self.viewport(ui, size, Subject::Wish);
         if top {
             ui.label(RichText::new("Tu peins surtout le dessus : c'est la face la moins fiable du calcul, la recette y est indicative.").color(WARN));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let blocker = self.search_blocker();
             let button = egui::Button::new(RichText::new("Trouver la recette").strong().color(Color32::from_rgb(24, 20, 18))).fill(ACCENT);
             let response = ui.add_enabled(blocker.is_none() && self.search.is_none(), button);
